@@ -47,7 +47,10 @@ async fn ambient_proxy_env_is_ignored() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = KeyName::parse("openai/prod").unwrap();
     let mut tokens = TokenStore::open(&dir).unwrap();
-    let token = tokens.issue(&key, Path::new("/p")).unwrap().token;
+    let token = tokens
+        .issue(apiward::platform::current_uid(), &key, Path::new("/p"))
+        .unwrap()
+        .token;
     let secrets = MemoryStore::default();
     secrets
         .set(apiward::platform::current_uid(), &key, "sk-real")

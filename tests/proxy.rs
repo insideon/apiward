@@ -79,12 +79,28 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
     let mut tokens = TokenStore::open(&dir).unwrap();
     let openai = KeyName::parse("openai/prod").unwrap();
     let anthropic = KeyName::parse("anthropic/x").unwrap();
-    let openai_token = tokens.issue(&openai, Path::new("/p")).unwrap().token;
-    let anthropic_token = tokens.issue(&anthropic, Path::new("/p")).unwrap().token;
+    let openai_token = tokens
+        .issue(apiward::platform::current_uid(), &openai, Path::new("/p"))
+        .unwrap()
+        .token;
+    let anthropic_token = tokens
+        .issue(
+            apiward::platform::current_uid(),
+            &anthropic,
+            Path::new("/p"),
+        )
+        .unwrap()
+        .token;
     let github = KeyName::parse("github/x").unwrap();
-    let github_token = tokens.issue(&github, Path::new("/p")).unwrap().token;
+    let github_token = tokens
+        .issue(apiward::platform::current_uid(), &github, Path::new("/p"))
+        .unwrap()
+        .token;
     let gone = KeyName::parse("openai/gone").unwrap();
-    let gone_token = tokens.issue(&gone, Path::new("/p")).unwrap().token;
+    let gone_token = tokens
+        .issue(apiward::platform::current_uid(), &gone, Path::new("/p"))
+        .unwrap()
+        .token;
 
     let secret_gets = Arc::new(AtomicUsize::new(0));
     let secrets = CountingStore {
@@ -697,4 +713,59 @@ async fn small_post_keeps_content_length_upstream() {
         Some("5")
     );
     assert!(reqs[0].headers.get("transfer-encoding").is_none());
+}
+
+#[tokio::test]
+async fn owners_are_isolated() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+
+    let dir = tmp_dir();
+    let name = KeyName::parse("openai/prod").unwrap();
+    let secrets = MemoryStore::default();
+    secrets.set(501, &name, "sk-owner-501").unwrap();
+    secrets.set(502, &name, "sk-owner-502").unwrap();
+    let mut tokens = TokenStore::open(&dir).unwrap();
+    let token = tokens.issue(501, &name, Path::new("/p")).unwrap().token;
+
+    let upstream = Url::parse(&up.uri()).unwrap();
+    let state = ProxyState {
+        secrets: Arc::new(secrets),
+        tokens: Arc::new(RwLock::new(tokens)),
+        limiter: Arc::new(default_limiter()),
+        log: Arc::new(CallLog::open(&dir).unwrap()),
+        services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
+        http: proxy::http_client(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, proxy::router(state)).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/openai/v1/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let reqs = up.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].headers["authorization"].to_str().unwrap(),
+        "Bearer sk-owner-501"
+    );
+    for (_, v) in reqs[0].headers.iter() {
+        assert!(!v.to_str().unwrap_or("").contains("sk-owner-502"));
+    }
+    // The call record carries the token's owner.
+    let text = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap();
+    assert!(text.contains("\"owner\":501"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

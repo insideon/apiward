@@ -170,8 +170,8 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
 
     // 6. Real key (on a blocking thread, since vault I/O can block)
     let secrets = st.secrets.clone();
-    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
-    let owner = crate::platform::current_uid();
+    // The key is fetched for the token's owner, never for another user.
+    let owner = binding.owner;
     let name = binding.key.clone();
     let key = match tokio::task::spawn_blocking(move || secrets.get(owner, &name)).await {
         Ok(Ok(Some(k))) => k,
@@ -211,6 +211,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
 
     let record = |status: u16| CallRecord {
         at,
+        owner: binding.owner,
         token: binding.token.clone(),
         key: binding.key.to_string(),
         project: binding.project.clone(),

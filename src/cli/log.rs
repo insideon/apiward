@@ -59,6 +59,7 @@ mod tests {
     fn row_columns_match_header() {
         let c = CallRecord {
             at: Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap(),
+            owner: 501,
             token: "aw_ph_abcd".into(),
             key: "openai/prod".into(),
             project: PathBuf::from("/p"),

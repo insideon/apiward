@@ -349,9 +349,14 @@ async fn handle(ctx: &Ctx, req: Request) -> Response {
             limit,
         } => {
             let log = ctx.log.clone();
-            match tokio::task::spawn_blocking(move || log.read(&LogFilter { key, project }, limit))
-                .await
-            {
+            // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
+            let owner = crate::platform::current_uid();
+            let filter = LogFilter {
+                owner,
+                key,
+                project,
+            };
+            match tokio::task::spawn_blocking(move || log.read(&filter, limit)).await {
                 Ok(Ok(calls)) => Ok(Response::Calls(calls)),
                 Ok(Err(e)) => Err(format!("could not read call history: {e}")),
                 Err(_) => Err("could not read call history".into()),
@@ -460,11 +465,13 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
 fn show(ctx: &Ctx, name: &str) -> Outcome {
     let name = parse_name(name)?;
     let meta = ctx.meta().get(&name).ok_or_else(|| not_registered(&name))?;
+    // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
+    let owner = crate::platform::current_uid();
     let tokens = ctx
         .tokens
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .for_key(&name)
+        .for_key(owner, &name)
         .into_iter()
         .map(|b| TokenBindingView {
             project: b.project,
@@ -532,9 +539,16 @@ async fn link(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
     let _op = ctx.ops.lock().await;
     let name = registered(ctx, name)?;
     let (token, created) = {
+        // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
+        let owner = crate::platform::current_uid();
         let mut tokens = ctx.tokens.write().unwrap_or_else(|e| e.into_inner());
-        let existed = tokens.for_key(&name).iter().any(|b| b.project == project);
-        let binding = tokens.issue(&name, &project).map_err(|e| e.to_string())?;
+        let existed = tokens
+            .for_key(owner, &name)
+            .iter()
+            .any(|b| b.project == project);
+        let binding = tokens
+            .issue(owner, &name, &project)
+            .map_err(|e| e.to_string())?;
         (binding.token, !existed)
     };
     {
@@ -561,11 +575,13 @@ async fn link(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
 async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
     let _op = ctx.ops.lock().await;
     let name = parse_name(name)?;
+    // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
+    let owner = crate::platform::current_uid();
     let removed = ctx
         .tokens
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .revoke(&name, &project)
+        .revoke(owner, &name, &project)
         .map_err(|e| e.to_string())?;
     if removed {
         let mut m = ctx.meta();

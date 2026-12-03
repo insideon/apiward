@@ -11,12 +11,28 @@ use crate::meta_store::{Result, StoreError};
 use crate::model::KeyName;
 use crate::paths;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenBinding {
     pub token: String,
+    /// OS uid of the user who issued the token.
+    pub owner: u32,
     pub key: KeyName,
     pub project: PathBuf,
     pub created_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for TokenBinding {
+    // Only the `aw_ph_xxxx` prefix of the token is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prefix: String = self.token.chars().take(10).collect();
+        f.debug_struct("TokenBinding")
+            .field("token", &format_args!("{prefix}…"))
+            .field("owner", &self.owner)
+            .field("key", &self.key)
+            .field("project", &self.project)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -63,17 +79,18 @@ impl TokenStore {
         Ok(TokenStore { path, bindings })
     }
 
-    /// Returns the existing binding for (key, project), or creates a new one.
-    pub fn issue(&mut self, key: &KeyName, project: &Path) -> Result<TokenBinding> {
+    /// Returns the existing binding for (owner, key, project), or creates a new one.
+    pub fn issue(&mut self, owner: u32, key: &KeyName, project: &Path) -> Result<TokenBinding> {
         if let Some(b) = self
             .bindings
             .iter()
-            .find(|b| &b.key == key && b.project == project)
+            .find(|b| b.owner == owner && &b.key == key && b.project == project)
         {
             return Ok(b.clone());
         }
         let binding = TokenBinding {
             token: new_token(),
+            owner,
             key: key.clone(),
             project: project.to_path_buf(),
             created_at: Utc::now(),
@@ -96,11 +113,11 @@ impl TokenStore {
     }
 
     /// Returns true if a binding was removed.
-    pub fn revoke(&mut self, key: &KeyName, project: &Path) -> Result<bool> {
+    pub fn revoke(&mut self, owner: u32, key: &KeyName, project: &Path) -> Result<bool> {
         let next: Vec<TokenBinding> = self
             .bindings
             .iter()
-            .filter(|b| !(&b.key == key && b.project == project))
+            .filter(|b| !(b.owner == owner && &b.key == key && b.project == project))
             .cloned()
             .collect();
         if next.len() == self.bindings.len() {
@@ -110,10 +127,10 @@ impl TokenStore {
         Ok(true)
     }
 
-    pub fn for_key(&self, key: &KeyName) -> Vec<TokenBinding> {
+    pub fn for_key(&self, owner: u32, key: &KeyName) -> Vec<TokenBinding> {
         self.bindings
             .iter()
-            .filter(|b| &b.key == key)
+            .filter(|b| b.owner == owner && &b.key == key)
             .cloned()
             .collect()
     }
@@ -147,6 +164,8 @@ mod tests {
         d
     }
 
+    const OWNER: u32 = 501;
+
     fn k() -> KeyName {
         KeyName::parse("openai/prod").unwrap()
     }
@@ -155,7 +174,7 @@ mod tests {
     fn token_format_and_lookup() {
         let d = tmp("fmt");
         let mut store = TokenStore::open(&d).unwrap();
-        let b = store.issue(&k(), Path::new("/p")).unwrap();
+        let b = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
         assert!(b.token.starts_with("aw_ph_") && b.token.len() == 6 + 32);
         assert!(
             b.token[6..]
@@ -175,12 +194,12 @@ mod tests {
     fn issue_is_idempotent_per_project() {
         let d = tmp("idem");
         let mut store = TokenStore::open(&d).unwrap();
-        let a = store.issue(&k(), Path::new("/p")).unwrap();
-        let b = store.issue(&k(), Path::new("/p")).unwrap();
-        let c = store.issue(&k(), Path::new("/q")).unwrap();
+        let a = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
+        let b = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
+        let c = store.issue(OWNER, &k(), Path::new("/q")).unwrap();
         assert_eq!(a, b);
         assert_ne!(a.token, c.token);
-        assert_eq!(store.for_key(&k()).len(), 2);
+        assert_eq!(store.for_key(OWNER, &k()).len(), 2);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -188,15 +207,44 @@ mod tests {
     fn revoke_removes_only_that_project() {
         let d = tmp("revoke");
         let mut store = TokenStore::open(&d).unwrap();
-        let a = store.issue(&k(), Path::new("/p")).unwrap();
-        let c = store.issue(&k(), Path::new("/q")).unwrap();
-        assert!(store.revoke(&k(), Path::new("/p")).unwrap());
-        assert!(!store.revoke(&k(), Path::new("/p")).unwrap());
+        let a = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
+        let c = store.issue(OWNER, &k(), Path::new("/q")).unwrap();
+        assert!(store.revoke(OWNER, &k(), Path::new("/p")).unwrap());
+        assert!(!store.revoke(OWNER, &k(), Path::new("/p")).unwrap());
         assert!(store.lookup(&a.token).is_none());
         assert!(store.lookup(&c.token).is_some());
         let store2 = TokenStore::open(&d).unwrap();
         assert!(store2.lookup(&a.token).is_none());
-        assert_eq!(store2.for_key(&k()).len(), 1);
+        assert_eq!(store2.for_key(OWNER, &k()).len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn same_project_different_owner_gets_different_token() {
+        let d = tmp("owners");
+        let mut store = TokenStore::open(&d).unwrap();
+        let a = store.issue(501, &k(), Path::new("/p")).unwrap();
+        let b = store.issue(502, &k(), Path::new("/p")).unwrap();
+        assert_ne!(a.token, b.token);
+        assert_eq!((a.owner, b.owner), (501, 502));
+        assert_eq!(store.lookup(&b.token).unwrap().owner, 502);
+        assert_eq!(store.for_key(501, &k()).len(), 1);
+        // revoking one owner's token leaves the other's alone
+        assert!(store.revoke(501, &k(), Path::new("/p")).unwrap());
+        assert!(store.lookup(&a.token).is_none());
+        assert!(store.lookup(&b.token).is_some());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn token_binding_debug_hides_token() {
+        let d = tmp("debug");
+        let mut store = TokenStore::open(&d).unwrap();
+        let b = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
+        let text = format!("{b:?}");
+        assert!(text.contains(&format!("{}…", &b.token[..10])), "{text}");
+        assert!(!text.contains(&b.token[..11]), "{text}");
+        assert!(text.contains("501") && text.contains("openai"), "{text}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -204,9 +252,10 @@ mod tests {
     fn toml_shape_is_human_readable() {
         let d = tmp("shape");
         let mut store = TokenStore::open(&d).unwrap();
-        store.issue(&k(), Path::new("/p")).unwrap();
+        store.issue(OWNER, &k(), Path::new("/p")).unwrap();
         let text = std::fs::read_to_string(d.join("tokens.toml")).unwrap();
         assert!(text.contains("[[tokens]]"), "{text}");
+        assert!(text.contains("owner = 501"), "{text}");
         assert!(text.contains("key = \"openai/prod\""), "{text}");
         assert!(text.contains("project = \"/p\""), "{text}");
         std::fs::remove_dir_all(&d).unwrap();
@@ -216,7 +265,7 @@ mod tests {
     fn files_are_0600() {
         let d = tmp("mode");
         let mut store = TokenStore::open(&d).unwrap();
-        store.issue(&k(), Path::new("/p")).unwrap();
+        store.issue(OWNER, &k(), Path::new("/p")).unwrap();
         let mode = std::fs::metadata(d.join("tokens.toml"))
             .unwrap()
             .permissions()

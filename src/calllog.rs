@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallRecord {
     pub at: DateTime<Utc>,
+    /// OS uid of the token owner.
+    pub owner: u32,
     pub token: String,
     pub key: String,
     pub project: PathBuf,
@@ -19,8 +21,10 @@ pub struct CallRecord {
     pub elapsed_ms: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct LogFilter {
+    /// Only this owner's records are returned.
+    pub owner: u32,
     pub key: Option<String>,
     pub project: Option<PathBuf>,
 }
@@ -65,6 +69,7 @@ impl CallLog {
             .lines()
             .rev()
             .filter_map(|l| serde_json::from_str::<CallRecord>(l).ok())
+            .filter(|r| r.owner == filter.owner)
             .filter(|r| filter.key.as_ref().is_none_or(|k| &r.key == k))
             .filter(|r| filter.project.as_ref().is_none_or(|p| &r.project == p))
             .take(limit)
@@ -86,9 +91,18 @@ mod tests {
         d
     }
 
+    fn filter(owner: u32) -> LogFilter {
+        LogFilter {
+            owner,
+            key: None,
+            project: None,
+        }
+    }
+
     fn rec(at: DateTime<Utc>, key: &str, project: &str) -> CallRecord {
         CallRecord {
             at,
+            owner: 501,
             token: TOKEN.into(),
             key: key.into(),
             project: PathBuf::from(project),
@@ -110,16 +124,17 @@ mod tests {
         log.append(&rec(t + Duration::seconds(2), "openai/prod", "/p/b"))
             .unwrap();
 
-        let all = log.read(&LogFilter::default(), 10).unwrap();
+        let all = log.read(&filter(501), 10).unwrap();
         assert_eq!(all.len(), 3);
         assert!(all[0].at > all[1].at && all[1].at > all[2].at);
         assert_eq!(all[0].project, PathBuf::from("/p/b"));
 
-        assert_eq!(log.read(&LogFilter::default(), 2).unwrap().len(), 2);
+        assert_eq!(log.read(&filter(501), 2).unwrap().len(), 2);
 
         let by_key = log
             .read(
                 &LogFilter {
+                    owner: 501,
                     key: Some("openai/prod".into()),
                     project: None,
                 },
@@ -130,6 +145,7 @@ mod tests {
         let by_proj = log
             .read(
                 &LogFilter {
+                    owner: 501,
                     key: None,
                     project: Some("/p/a".into()),
                 },
@@ -140,6 +156,7 @@ mod tests {
         let both = log
             .read(
                 &LogFilter {
+                    owner: 501,
                     key: Some("openai/prod".into()),
                     project: Some("/p/a".into()),
                 },
@@ -149,6 +166,23 @@ mod tests {
         assert_eq!(both.len(), 1);
         assert_eq!(both[0].key, "openai/prod");
         assert_eq!(both[0].token, "aw_ph_0123");
+    }
+
+    #[test]
+    fn log_filter_by_owner() {
+        let d = tmp("owner");
+        let log = CallLog::open(&d).unwrap();
+        let mut other = rec(Utc::now(), "openai/prod", "/p/a");
+        other.owner = 502;
+        log.append(&rec(Utc::now(), "openai/prod", "/p/a")).unwrap();
+        log.append(&other).unwrap();
+        let mine = log.read(&filter(501), 10).unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].owner, 501);
+        assert_eq!(log.read(&filter(502), 10).unwrap().len(), 1);
+        assert!(log.read(&filter(503), 10).unwrap().is_empty());
+        let text = std::fs::read_to_string(d.join("calls.jsonl")).unwrap();
+        assert!(text.contains("\"owner\":501"), "{text}");
     }
 
     #[test]
@@ -190,9 +224,9 @@ mod tests {
             writeln!(f, "not json").unwrap();
         }
         log.append(&rec(Utc::now(), "k/b", "/p")).unwrap();
-        assert_eq!(log.read(&LogFilter::default(), 10).unwrap().len(), 2);
+        assert_eq!(log.read(&filter(501), 10).unwrap().len(), 2);
 
         std::fs::remove_file(d.join("calls.jsonl")).unwrap();
-        assert!(log.read(&LogFilter::default(), 10).unwrap().is_empty());
+        assert!(log.read(&filter(501), 10).unwrap().is_empty());
     }
 }
