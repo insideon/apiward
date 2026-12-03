@@ -89,25 +89,14 @@ pub enum Command {
 pub enum DaemonCmd {
     /// Run the proxy and management socket (stop with Ctrl-C)
     Run {
-        #[arg(long, env = "APIWARD_PORT", default_value_t = DEFAULT_PORT)]
+        #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 }
 
-/// Proxy port: `APIWARD_PORT` or 7777.
-pub fn port_from_env() -> CliResult<u16> {
-    match std::env::var("APIWARD_PORT") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid APIWARD_PORT value: {v}")),
-        _ => Ok(DEFAULT_PORT),
-    }
-}
-
 /// Sends a request to the daemon and turns errors reported by the daemon into `Err`.
 pub fn call(req: &Request) -> CliResult<Response> {
-    match ipc::send(&paths::socket_path(), req) {
+    match ipc::send(&paths::client_socket(), req) {
         Ok(Response::Error { message }) => Err(message),
         Ok(r) => Ok(r),
         Err(e) => Err(e.to_string()),
@@ -151,19 +140,19 @@ pub fn run(cli: Cli) -> CliResult {
 
 fn run_daemon(port: u16) -> CliResult {
     use std::sync::Arc;
-    let home = paths::ensure_home().map_err(|e| format!("cannot create config directory: {e}"))?;
+    let dirs = crate::platform::system_paths();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;
     let daemon = crate::daemon::Daemon::new(
-        home,
+        dirs.clone(),
         Arc::new(crate::secret_store::KeychainStore::new()),
         port,
     );
     println!(
         "proxy 127.0.0.1:{port} · socket {}",
-        paths::socket_path().display()
+        dirs.socket().display()
     );
     rt.block_on(daemon.run()).map_err(|e| e.to_string())
 }

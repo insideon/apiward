@@ -1,22 +1,55 @@
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Pure resolution of the config dir: non-empty `APIWARD_HOME` value wins,
-/// otherwise `<user_home>/.config/apiward`.
-pub fn home_from(env_value: Option<OsString>, user_home: PathBuf) -> PathBuf {
-    match env_value {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => user_home.join(".config/apiward"),
+/// Locations the daemon uses: persistent data and runtime (socket) directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonPaths {
+    pub data_dir: PathBuf,
+    pub run_dir: PathBuf,
+}
+
+impl DaemonPaths {
+    pub fn config(&self) -> PathBuf {
+        self.data_dir.join("config.toml")
+    }
+    pub fn vault_key(&self) -> PathBuf {
+        self.data_dir.join("vault.key")
+    }
+    pub fn vault(&self) -> PathBuf {
+        self.data_dir.join("vault.bin")
+    }
+    pub fn tokens(&self) -> PathBuf {
+        self.data_dir.join("tokens.toml")
+    }
+    pub fn calls(&self) -> PathBuf {
+        self.data_dir.join("calls.jsonl")
+    }
+    /// Per-user metadata directory.
+    pub fn user_dir(&self, uid: u32) -> PathBuf {
+        self.data_dir.join("users").join(uid.to_string())
+    }
+    pub fn socket(&self) -> PathBuf {
+        self.run_dir.join("aw.sock")
     }
 }
 
-pub fn home() -> PathBuf {
-    let user_home = std::env::var_os("HOME")
+/// Test-only socket override (`APIWARD_TEST_SOCKET`). Debug builds only; an
+/// empty value counts as unset.
+#[cfg(debug_assertions)]
+pub fn client_socket_override() -> Option<PathBuf> {
+    std::env::var_os("APIWARD_TEST_SOCKET")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home_from(std::env::var_os("APIWARD_HOME"), user_home)
+}
+
+/// Socket the CLI connects to.
+pub fn client_socket() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(p) = client_socket_override() {
+        return p;
+    }
+    crate::platform::system_paths().socket()
 }
 
 /// Create `dir` (and parents) if missing and force mode 0700 on it.
@@ -50,34 +83,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-pub fn ensure_home() -> io::Result<PathBuf> {
-    let h = home();
-    ensure_dir(&h)?;
-    Ok(h)
-}
-
-pub fn socket_path() -> PathBuf {
-    home().join("daemon.sock")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn home_respects_env() {
-        let user = PathBuf::from("/Users/x");
-        assert_eq!(
-            home_from(Some(OsString::from("/tmp/aw")), user.clone()),
-            PathBuf::from("/tmp/aw")
-        );
-        assert_eq!(home_from(None, user.clone()), user.join(".config/apiward"));
-        assert_eq!(
-            home_from(Some(OsString::new()), user.clone()),
-            user.join(".config/apiward")
-        );
-    }
 
     #[test]
     fn ensure_dir_creates_with_0700() {
@@ -96,7 +105,31 @@ mod tests {
     }
 
     #[test]
-    fn socket_is_under_home() {
-        assert!(socket_path().ends_with("daemon.sock"));
+    fn daemon_paths_layout() {
+        let p = DaemonPaths {
+            data_dir: PathBuf::from("/d"),
+            run_dir: PathBuf::from("/r"),
+        };
+        assert_eq!(p.config(), PathBuf::from("/d/config.toml"));
+        assert_eq!(p.vault_key(), PathBuf::from("/d/vault.key"));
+        assert_eq!(p.vault(), PathBuf::from("/d/vault.bin"));
+        assert_eq!(p.tokens(), PathBuf::from("/d/tokens.toml"));
+        assert_eq!(p.calls(), PathBuf::from("/d/calls.jsonl"));
+        assert_eq!(p.user_dir(501), PathBuf::from("/d/users/501"));
+        assert_eq!(p.socket(), PathBuf::from("/r/aw.sock"));
+    }
+
+    // Env-var tests share one #[test] so they never race each other.
+    #[test]
+    fn client_socket_uses_override_in_debug() {
+        // SAFETY: only this test touches APIWARD_TEST_SOCKET in this process.
+        unsafe { std::env::remove_var("APIWARD_TEST_SOCKET") };
+        assert_eq!(client_socket(), crate::platform::system_paths().socket());
+        unsafe { std::env::set_var("APIWARD_TEST_SOCKET", "/tmp/x.sock") };
+        assert_eq!(client_socket_override(), Some(PathBuf::from("/tmp/x.sock")));
+        assert_eq!(client_socket(), PathBuf::from("/tmp/x.sock"));
+        unsafe { std::env::set_var("APIWARD_TEST_SOCKET", "") };
+        assert_eq!(client_socket_override(), None);
+        unsafe { std::env::remove_var("APIWARD_TEST_SOCKET") };
     }
 }

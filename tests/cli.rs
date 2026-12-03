@@ -1,8 +1,9 @@
 use assert_cmd::Command;
 
-fn aw(home: &std::path::Path) -> Command {
+/// `aw` pointed at a socket that does not exist (debug-build override).
+fn aw(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("aw").unwrap();
-    c.env("APIWARD_HOME", home).env_remove("APIWARD_PORT");
+    c.env("APIWARD_TEST_SOCKET", dir.join("none.sock"));
     c
 }
 

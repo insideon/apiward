@@ -23,6 +23,7 @@ tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-ut
 clap = { version = "4.6.10", features = ["derive", "env"] }
 rpassword = "7.5.5"
 comfy-table = "8.0.1"
+nix = { version = "0.32.0", features = ["user", "socket", "fs"] }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

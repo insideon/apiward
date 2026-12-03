@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use apiward::daemon::{Daemon, DaemonHandle};
 use apiward::ipc::{self, IpcError, Request, Response};
 use apiward::model::{CheckStatus, HistoryKind, KeyName, Usage};
+use apiward::paths::DaemonPaths;
 use apiward::proxy::ServiceLookup;
 use apiward::secret_store::{MemoryStore, SecretStore};
 use apiward::services::builtin;
@@ -52,6 +53,14 @@ impl Drop for Harness {
     }
 }
 
+/// Temp `DaemonPaths` under `root`: data in `root/data`, socket in `root/run`.
+fn dp(root: &Path) -> DaemonPaths {
+    DaemonPaths {
+        data_dir: root.join("data"),
+        run_dir: root.join("run"),
+    }
+}
+
 fn tmp_dir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     // Use a short path because of the Unix socket path length limit (104 bytes).
@@ -81,7 +90,7 @@ fn services(upstream: &str) -> ServiceLookup {
 async fn start(upstream: &str) -> Harness {
     let dir = tmp_dir();
     let secrets = Arc::new(MemoryStore::default());
-    let handle = Daemon::with_services(dir.clone(), secrets.clone(), 0, services(upstream))
+    let handle = Daemon::with_services(dp(&dir), secrets.clone(), 0, services(upstream))
         .spawn()
         .await
         .unwrap();
@@ -141,7 +150,7 @@ async fn add_then_list_shows_meta_without_secret() {
     assert_eq!(kinds, [HistoryKind::Added, HistoryKind::Checked]);
 
     // keys.toml does not hold the value either
-    let text = std::fs::read_to_string(h.dir.join("keys.toml")).unwrap();
+    let text = std::fs::read_to_string(h.dir.join("data/keys.toml")).unwrap();
     assert!(!text.contains("sk-real"));
 
     // Registering the same name again is an error
@@ -452,10 +461,14 @@ async fn socket_is_0600() {
     let up = MockServer::start().await;
     let h = start(&up.uri()).await;
     let sock = h.sock();
-    assert_eq!(sock, h.dir.join("daemon.sock"));
+    assert_eq!(sock, h.dir.join("run/aw.sock"));
     let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    let dir_mode = std::fs::metadata(&h.dir).unwrap().permissions().mode() & 0o777;
+    let dir_mode = std::fs::metadata(h.dir.join("run"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(dir_mode, 0o700);
     h.stop().await;
     assert!(!sock.exists(), "the socket file is removed on shutdown");
@@ -464,12 +477,12 @@ async fn socket_is_0600() {
 #[tokio::test]
 async fn stale_socket_is_replaced() {
     let dir = tmp_dir();
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("run")).unwrap();
     // Socket file left by a dead daemon: the file exists and nobody is listening.
-    drop(std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap());
-    assert!(dir.join("daemon.sock").exists());
+    drop(std::os::unix::net::UnixListener::bind(dir.join("run/aw.sock")).unwrap());
+    assert!(dir.join("run/aw.sock").exists());
     let handle = Daemon::with_services(
-        dir.clone(),
+        dp(&dir),
         Arc::new(MemoryStore::default()),
         0,
         services("http://127.0.0.1:1"),
@@ -525,7 +538,7 @@ fn request_wire_format_is_tagged() {
 
 #[test]
 fn send_reports_daemon_not_running() {
-    let missing = Path::new("/tmp/awd-missing-socket/daemon.sock");
+    let missing = Path::new("/tmp/awd-missing-socket/aw.sock");
     assert!(matches!(
         ipc::send(missing, &Request::List),
         Err(IpcError::DaemonNotRunning)
@@ -533,7 +546,7 @@ fn send_reports_daemon_not_running() {
     // A socket file that exists but nobody listens on -> connection refused
     let dir = tmp_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("daemon.sock");
+    let p = dir.join("aw.sock");
     drop(std::os::unix::net::UnixListener::bind(&p).unwrap());
     assert!(matches!(
         ipc::send(&p, &Request::List),
@@ -549,7 +562,7 @@ async fn second_daemon_on_same_home_is_refused() {
     // Same port: must report AlreadyRunning before a port conflict.
     let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
     let second = Daemon::with_services(
-        h.dir.clone(),
+        dp(&h.dir),
         Arc::new(MemoryStore::default()),
         port,
         services(&up.uri()),
@@ -593,7 +606,7 @@ async fn port_in_use_fails_without_leaving_socket() {
     let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
     let dir = tmp_dir();
     let r = Daemon::with_services(
-        dir.clone(),
+        dp(&dir),
         Arc::new(MemoryStore::default()),
         port,
         services(&up.uri()),
@@ -604,7 +617,7 @@ async fn port_in_use_fails_without_leaving_socket() {
         r.err(),
         Some(apiward::daemon::DaemonError::Bind { .. })
     ));
-    assert!(!dir.join("daemon.sock").exists());
+    assert!(!dir.join("run/aw.sock").exists());
     let _ = std::fs::remove_dir_all(&dir);
     h.stop().await;
 }
@@ -613,9 +626,9 @@ async fn port_in_use_fails_without_leaving_socket() {
 async fn unprobeable_socket_path_is_not_removed() {
     // If a directory sits where the socket should be, connect fails with an error other than refused/not-found, so it is not removed.
     let dir = tmp_dir();
-    std::fs::create_dir_all(dir.join("daemon.sock")).unwrap();
+    std::fs::create_dir_all(dir.join("run/aw.sock")).unwrap();
     let r = Daemon::with_services(
-        dir.clone(),
+        dp(&dir),
         Arc::new(MemoryStore::default()),
         0,
         services("http://127.0.0.1:1"),
@@ -626,6 +639,6 @@ async fn unprobeable_socket_path_is_not_removed() {
         r.err(),
         Some(apiward::daemon::DaemonError::Socket { .. })
     ));
-    assert!(dir.join("daemon.sock").is_dir());
+    assert!(dir.join("run/aw.sock").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
 }

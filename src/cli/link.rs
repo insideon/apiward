@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use super::{CliResult, call, port_from_env, prompt_line};
+use super::{CliResult, DEFAULT_PORT, call, prompt_line};
 use crate::dotenv;
 use crate::ipc::{Request, Response};
 use crate::model::KeyName;
@@ -39,7 +39,8 @@ fn project_dir() -> CliResult<PathBuf> {
 pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) -> CliResult {
     let (key, svc) = service_of(name)?;
     let project = project_dir()?;
-    let port = port_from_env()?;
+    // TODO(task 5/6): use the port the daemon reports.
+    let port = DEFAULT_PORT;
     let host = host_for(&project, host.as_deref());
     let base = base_url(&svc, &host, port);
 

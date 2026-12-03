@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod meta_store;
 pub mod model;
 pub mod paths;
+pub mod platform;
 pub mod proxy;
 pub mod ratelimit;
 pub mod redact;

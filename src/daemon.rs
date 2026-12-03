@@ -22,7 +22,7 @@ use crate::check::{CheckOutcome, check_key};
 use crate::ipc::{MAX_LINE, Request, Response, TokenBindingView};
 use crate::meta_store::{MetaStore, StoreError};
 use crate::model::{CheckRecord, CheckStatus, HistoryKind, KeyMeta, KeyName, Usage, hint_of};
-use crate::paths;
+use crate::paths::{self, DaemonPaths};
 use crate::proxy::{self, ProxyState, ServiceLookup};
 use crate::ratelimit::RateLimiter;
 use crate::secret_store::SecretStore;
@@ -67,7 +67,7 @@ pub enum DaemonError {
 }
 
 pub struct Daemon {
-    home: PathBuf,
+    paths: DaemonPaths,
     secrets: Arc<dyn SecretStore>,
     port: u16,
     services: ServiceLookup,
@@ -123,19 +123,19 @@ impl Ctx {
 }
 
 impl Daemon {
-    pub fn new(home: PathBuf, secrets: Arc<dyn SecretStore>, port: u16) -> Daemon {
-        Daemon::with_services(home, secrets, port, Arc::new(builtin))
+    pub fn new(paths: DaemonPaths, secrets: Arc<dyn SecretStore>, port: u16) -> Daemon {
+        Daemon::with_services(paths, secrets, port, Arc::new(builtin))
     }
 
     /// For tests: swaps in service definitions (upstreams).
     pub fn with_services(
-        home: PathBuf,
+        paths: DaemonPaths,
         secrets: Arc<dyn SecretStore>,
         port: u16,
         services: ServiceLookup,
     ) -> Daemon {
         Daemon {
-            home,
+            paths,
             secrets,
             port,
             services,
@@ -144,18 +144,20 @@ impl Daemon {
 
     /// Opens the proxy and the management socket and runs them in the background.
     pub async fn spawn(self) -> Result<DaemonHandle, DaemonError> {
-        let home = self.home;
-        paths::ensure_dir(&home).map_err(|source| DaemonError::Home {
-            path: home.clone(),
-            source,
-        })?;
-        let meta = MetaStore::open(&home)?;
-        let tokens = Arc::new(RwLock::new(TokenStore::open(&home)?));
-        let log = Arc::new(CallLog::open(&home).map_err(DaemonError::Log)?);
+        let paths = self.paths;
+        for dir in [&paths.data_dir, &paths.run_dir] {
+            paths::ensure_dir(dir).map_err(|source| DaemonError::Home {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+        let meta = MetaStore::open(&paths.data_dir)?;
+        let tokens = Arc::new(RwLock::new(TokenStore::open(&paths.data_dir)?));
+        let log = Arc::new(CallLog::open(&paths.data_dir).map_err(DaemonError::Log)?);
         let http = proxy::http_client();
 
         // Open the socket first: if a daemon is already running, report AlreadyRunning rather than a port conflict.
-        let socket_path = home.join("daemon.sock");
+        let socket_path = paths.socket();
         let unix = bind_socket(&socket_path)?;
         let tcp = async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await?;
