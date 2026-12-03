@@ -1,5 +1,7 @@
 pub mod calllog;
 pub mod check;
+pub mod daemon;
+pub mod ipc;
 pub mod meta_store;
 pub mod model;
 pub mod paths;
