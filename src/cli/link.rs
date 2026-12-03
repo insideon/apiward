@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use super::{CliResult, DEFAULT_PORT, call, prompt_line};
+use super::{CliResult, call, prompt_line};
 use crate::dotenv;
 use crate::ipc::{Request, Response};
 use crate::model::KeyName;
@@ -19,6 +19,11 @@ pub fn host_for(dir: &Path, explicit: Option<&str>) -> String {
 }
 
 pub fn base_url(svc: &ServiceDef, host: &str, port: u16) -> String {
+    base_url_with(svc, host, &port.to_string())
+}
+
+/// `port` is a number, or the literal `<port>` in the preview (the daemon reports the real one).
+fn base_url_with(svc: &ServiceDef, host: &str, port: &str) -> String {
     format!("http://{host}:{port}/{}{}", svc.id, svc.base_suffix)
 }
 
@@ -39,14 +44,15 @@ fn project_dir() -> CliResult<PathBuf> {
 pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) -> CliResult {
     let (key, svc) = service_of(name)?;
     let project = project_dir()?;
-    // TODO(task 5/6): use the port the daemon reports.
-    let port = DEFAULT_PORT;
     let host = host_for(&project, host.as_deref());
-    let base = base_url(&svc, &host, port);
 
     println!("Writing these two lines to {}:", env_file.display());
     println!("  {}=<placeholder token>", svc.key_env);
-    println!("  {}={base}", svc.base_env);
+    println!(
+        "  {}={}",
+        svc.base_env,
+        base_url_with(&svc, &host, "<port>")
+    );
     if !yes {
         if !std::io::stdin().is_terminal() {
             return Err(
@@ -60,13 +66,18 @@ pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) ->
         }
     }
 
-    let Response::Linked { token, created } = call(&Request::Link {
+    let Response::Linked {
+        token,
+        created,
+        port,
+    } = call(&Request::Link {
         name: key.to_string(),
         project: project.clone(),
     })?
     else {
         return Err("invalid daemon response".into());
     };
+    let base = base_url(&svc, &host, port);
     dotenv::upsert(env_file, &[(svc.key_env, &token), (svc.base_env, &base)])
         .map_err(|e| format!("cannot write {}: {e}", env_file.display()))?;
     let verb = if created { "linked" } else { "relinked" };
@@ -121,5 +132,9 @@ mod tests {
         );
         let a = services::builtin("anthropic").unwrap();
         assert_eq!(base_url(&a, "127.0.0.1", 9), "http://127.0.0.1:9/anthropic");
+        assert_eq!(
+            base_url_with(&a, "127.0.0.1", "<port>"),
+            "http://127.0.0.1:<port>/anthropic"
+        );
     }
 }

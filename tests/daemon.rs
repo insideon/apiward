@@ -5,13 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use apiward::calllog::{CallLog, CallRecord};
+use apiward::config::DaemonConfig;
 use apiward::daemon::{Daemon, DaemonHandle};
 use apiward::ipc::{self, IpcError, Request, Response};
+use apiward::meta_store::MetaStore;
 use apiward::model::{CheckStatus, HistoryKind, KeyName, Usage};
 use apiward::paths::DaemonPaths;
+use apiward::platform::current_uid;
 use apiward::proxy::ServiceLookup;
 use apiward::secret_store::{MemoryStore, SecretStore};
 use apiward::services::builtin;
+use apiward::tokens::TokenStore;
 use chrono::NaiveDate;
 use url::Url;
 use wiremock::matchers::{header, method, path};
@@ -54,11 +59,26 @@ impl Drop for Harness {
 }
 
 /// Temp `DaemonPaths` under `root`: data in `root/data`, socket in `root/run`.
+/// The run directory is created here, as the installer does in production.
 fn dp(root: &Path) -> DaemonPaths {
+    std::fs::create_dir_all(root.join("run")).unwrap();
     DaemonPaths {
         data_dir: root.join("data"),
         run_dir: root.join("run"),
     }
+}
+
+/// Config allowing only the given uids, with an OS-chosen proxy port.
+fn cfg(allowed: Vec<u32>, port: u16) -> DaemonConfig {
+    DaemonConfig {
+        allowed_uids: allowed,
+        port,
+    }
+}
+
+/// Config allowing the current user.
+fn me(port: u16) -> DaemonConfig {
+    cfg(vec![current_uid()], port)
 }
 
 fn tmp_dir() -> PathBuf {
@@ -88,9 +108,20 @@ fn services(upstream: &str) -> ServiceLookup {
 }
 
 async fn start(upstream: &str) -> Harness {
+    start_with(upstream, me(0), |_, _| {}).await
+}
+
+/// Starts a daemon after `seed` has written data into its directories and store.
+async fn start_with(
+    upstream: &str,
+    config: DaemonConfig,
+    seed: impl FnOnce(&DaemonPaths, &MemoryStore),
+) -> Harness {
     let dir = tmp_dir();
     let secrets = Arc::new(MemoryStore::default());
-    let handle = Daemon::with_services(dp(&dir), secrets.clone(), 0, services(upstream))
+    let paths = dp(&dir);
+    seed(&paths, &secrets);
+    let handle = Daemon::with_paths(paths, secrets.clone(), config, services(upstream))
         .spawn()
         .await
         .unwrap();
@@ -157,7 +188,11 @@ async fn add_then_list_shows_meta_without_secret() {
     assert_eq!(kinds, [HistoryKind::Added, HistoryKind::Checked]);
 
     // keys.toml does not hold the value either
-    let text = std::fs::read_to_string(h.dir.join("data/keys.toml")).unwrap();
+    let text = std::fs::read_to_string(
+        h.dir
+            .join(format!("data/users/{}/keys.toml", current_uid())),
+    )
+    .unwrap();
     assert!(!text.contains("sk-real"));
 
     // Registering the same name again is an error
@@ -230,7 +265,7 @@ async fn link_then_proxy_end_to_end() {
             project: project.clone(),
         })
         .await;
-    let Response::Linked { token, created } = resp else {
+    let Response::Linked { token, created, .. } = resp else {
         panic!("{resp:?}")
     };
     assert!(created);
@@ -347,6 +382,7 @@ async fn link_is_idempotent() {
     let Response::Linked {
         token: t1,
         created: c1,
+        ..
     } = h.call(link()).await
     else {
         panic!()
@@ -354,6 +390,7 @@ async fn link_is_idempotent() {
     let Response::Linked {
         token: t2,
         created: c2,
+        ..
     } = h.call(link()).await
     else {
         panic!()
@@ -469,34 +506,342 @@ async fn check_records_result_and_fills_github_expiry() {
 }
 
 #[tokio::test]
-async fn socket_is_0600() {
+async fn socket_is_0666_and_peer_checked() {
     let up = MockServer::start().await;
-    let h = start(&up.uri()).await;
-    let sock = h.sock();
-    assert_eq!(sock, h.dir.join("run/aw.sock"));
+    let dir = tmp_dir();
+    let paths = dp(&dir);
+    // The daemon must leave the installer-owned run directory alone.
+    std::fs::set_permissions(&paths.run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let handle = Daemon::with_paths(
+        paths,
+        Arc::new(MemoryStore::default()),
+        me(0),
+        services(&up.uri()),
+    )
+    .spawn()
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    assert_eq!(sock, dir.join("run/aw.sock"));
     let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    let dir_mode = std::fs::metadata(h.dir.join("run"))
+    assert_eq!(mode, 0o666);
+    let dir_mode = std::fs::metadata(dir.join("run"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    h.stop().await;
+    assert_eq!(dir_mode, 0o755, "run_dir is not chmodded by the daemon");
+    let data_mode = std::fs::metadata(dir.join("data"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(data_mode, 0o700);
+    // Anyone may connect, but the peer uid decides: the current user is allowed.
+    let s = sock.clone();
+    let resp = tokio::task::spawn_blocking(move || ipc::send(&s, &Request::List))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp, Response::Keys(vec![]));
+    handle.shutdown().await;
     assert!(!sock.exists(), "the socket file is removed on shutdown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn missing_run_dir_fails_startup() {
+    let dir = tmp_dir();
+    let paths = DaemonPaths {
+        data_dir: dir.join("data"),
+        run_dir: dir.join("run"),
+    };
+    let r = Daemon::with_paths(
+        paths,
+        Arc::new(MemoryStore::default()),
+        me(0),
+        services("http://127.0.0.1:1"),
+    )
+    .spawn()
+    .await;
+    let err = r.err().expect("startup must fail without run_dir");
+    assert!(
+        matches!(err, apiward::daemon::DaemonError::RunDirMissing(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("socket directory"), "{err}");
+    assert!(
+        !dir.join("run").exists(),
+        "the daemon does not create run_dir"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn allowed_peer_works_end_to_end() {
+    let up = MockServer::start().await;
+    mount_check(&up, 200).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"ok\":true}"))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", KEY, false)).await, Response::Ok);
+    let name = KeyName::parse("openai/prod").unwrap();
+    // The key is stored for the connecting peer.
+    assert!(h.secrets.get(current_uid(), &name).unwrap().is_some());
+
+    let project = PathBuf::from("/p/e2e");
+    let resp = h
+        .call(Request::Link {
+            name: "openai/prod".into(),
+            project: project.clone(),
+        })
+        .await;
+    let Response::Linked {
+        token,
+        created,
+        port,
+    } = resp
+    else {
+        panic!("{resp:?}")
+    };
+    assert!(created);
+    // Linked reports the proxy port the daemon actually bound.
+    assert_eq!(port, h.handle.as_ref().unwrap().bound_proxy_addr().port());
+
+    let r = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{port}/openai/v1/chat/completions"
+        ))
+        .bearer_auth(&token)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    let Response::Calls(calls) = h
+        .call(Request::Log {
+            key: None,
+            project: None,
+            limit: 10,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].owner, current_uid());
+    assert_eq!(calls[0].project, project);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn disallowed_peer_is_refused_before_reading() {
+    let up = MockServer::start().await;
+    mount_check(&up, 200).await;
+    let foreign = current_uid() + 1;
+    let h = start_with(&up.uri(), cfg(vec![foreign], 0), |_, _| {}).await;
+    let refused = Response::error("this user is not allowed to use apiward");
+    let reqs = vec![
+        add("openai/prod", KEY, true),
+        Request::List,
+        Request::Show {
+            name: "openai/prod".into(),
+        },
+        Request::Check { name: None },
+        Request::Link {
+            name: "openai/prod".into(),
+            project: "/p/app".into(),
+        },
+        Request::Unlink {
+            name: "openai/prod".into(),
+            project: "/p/app".into(),
+        },
+        Request::Log {
+            key: None,
+            project: None,
+            limit: 10,
+        },
+    ];
+    for req in reqs {
+        let resp = h.call(req).await;
+        assert_eq!(resp, refused);
+        assert!(!json(&resp).contains("sk-real"));
+    }
+    // Even an unparseable request gets the same refusal: nothing is read.
+    let sock = h.sock();
+    let line = tokio::task::spawn_blocking(move || {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        let _ = s.write_all(b"not json\n");
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        line
+    })
+    .await
+    .unwrap();
+    assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), refused);
+
+    // Nothing was stored for anyone.
+    let name = KeyName::parse("openai/prod").unwrap();
+    assert!(h.secrets.get(current_uid(), &name).unwrap().is_none());
+    assert!(h.secrets.get(foreign, &name).unwrap().is_none());
+    assert!(!h.dir.join("data/users").exists());
+    let tokens = TokenStore::open(&h.dir.join("data")).unwrap();
+    assert!(tokens.for_key(current_uid(), &name).is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn log_and_list_are_scoped_to_peer() {
+    let up = MockServer::start().await;
+    let mine = current_uid();
+    let foreign = mine + 1000;
+    let theirs = KeyName::parse("openai/theirs").unwrap();
+    let h = start_with(&up.uri(), me(0), |paths, secrets| {
+        secrets.set(foreign, &theirs, "sk-foreign-9999").unwrap();
+        apiward::paths::ensure_dir(&paths.data_dir).unwrap();
+        let mut tokens = TokenStore::open(&paths.data_dir).unwrap();
+        tokens
+            .issue(foreign, &theirs, Path::new("/p/foreign"))
+            .unwrap();
+        std::fs::create_dir_all(paths.user_dir(foreign)).unwrap();
+        let mut meta = MetaStore::open(&paths.user_dir(foreign)).unwrap();
+        meta.upsert(apiward::model::KeyMeta {
+            name: theirs.clone(),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            expires_at: None,
+            memo: "foreign".into(),
+            hint: "9999".into(),
+            usages: vec![],
+            history: vec![],
+            last_check: None,
+        })
+        .unwrap();
+        CallLog::open(&paths.data_dir)
+            .unwrap()
+            .append(&CallRecord {
+                at: chrono::Utc::now(),
+                owner: foreign,
+                token: "aw_ph_abcd".into(),
+                key: "openai/theirs".into(),
+                project: "/p/foreign".into(),
+                method: "POST".into(),
+                path: "/v1/foreign".into(),
+                status: 200,
+                elapsed_ms: 1,
+            })
+            .unwrap();
+    })
+    .await;
+
+    // The current user's own data.
+    assert_eq!(h.call(add("openai/mine", KEY, true)).await, Response::Ok);
+    let Response::Linked { token, .. } = h
+        .call(Request::Link {
+            name: "openai/mine".into(),
+            project: "/p/mine".into(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    let r = reqwest::Client::new()
+        .post(format!("{}/openai/v1/x", h.proxy_base()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let _ = r.status();
+
+    let Response::Keys(keys) = h.call(Request::List).await else {
+        panic!()
+    };
+    let names: Vec<String> = keys.iter().map(|k| k.name.to_string()).collect();
+    assert_eq!(names, ["openai/mine"]);
+
+    let resp = h
+        .call(Request::Show {
+            name: "openai/theirs".into(),
+        })
+        .await;
+    let Response::Error { message } = &resp else {
+        panic!("{resp:?}")
+    };
+    assert!(message.contains("not registered"), "{message}");
+
+    // Linking the foreign key name is refused too: it is not registered for this peer.
+    assert!(matches!(
+        h.call(Request::Link {
+            name: "openai/theirs".into(),
+            project: "/p/x".into(),
+        })
+        .await,
+        Response::Error { .. }
+    ));
+
+    let Response::Calls(calls) = h
+        .call(Request::Log {
+            key: None,
+            project: None,
+            limit: 100,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls.iter().all(|c| c.owner == mine));
+    assert_eq!(calls[0].key, "openai/mine");
+    let Response::Calls(calls) = h
+        .call(Request::Log {
+            key: Some("openai/theirs".into()),
+            project: None,
+            limit: 100,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+
+    // The foreign user's data is untouched.
+    assert_eq!(
+        h.secrets.get(foreign, &theirs).unwrap().unwrap().as_str(),
+        "sk-foreign-9999"
+    );
+    let meta = MetaStore::open(&h.dir.join(format!("data/users/{foreign}"))).unwrap();
+    assert_eq!(meta.list().len(), 1);
+    assert!(meta.get(&KeyName::parse("openai/mine").unwrap()).is_none());
+    let mode = std::fs::metadata(h.dir.join(format!("data/users/{mine}")))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+    let mode = std::fs::metadata(h.dir.join("data/users"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+    h.stop().await;
 }
 
 #[tokio::test]
 async fn stale_socket_is_replaced() {
     let dir = tmp_dir();
-    std::fs::create_dir_all(dir.join("run")).unwrap();
+    let paths = dp(&dir);
     // Socket file left by a dead daemon: the file exists and nobody is listening.
     drop(std::os::unix::net::UnixListener::bind(dir.join("run/aw.sock")).unwrap());
     assert!(dir.join("run/aw.sock").exists());
-    let handle = Daemon::with_services(
-        dp(&dir),
+    let handle = Daemon::with_paths(
+        paths,
         Arc::new(MemoryStore::default()),
-        0,
+        me(0),
         services("http://127.0.0.1:1"),
     )
     .spawn()
@@ -573,10 +918,10 @@ async fn second_daemon_on_same_home_is_refused() {
     let h = start(&up.uri()).await;
     // Same port: must report AlreadyRunning before a port conflict.
     let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
-    let second = Daemon::with_services(
+    let second = Daemon::with_paths(
         dp(&h.dir),
         Arc::new(MemoryStore::default()),
-        port,
+        me(port),
         services(&up.uri()),
     )
     .spawn()
@@ -617,10 +962,10 @@ async fn port_in_use_fails_without_leaving_socket() {
     let h = start(&up.uri()).await;
     let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
     let dir = tmp_dir();
-    let r = Daemon::with_services(
+    let r = Daemon::with_paths(
         dp(&dir),
         Arc::new(MemoryStore::default()),
-        port,
+        me(port),
         services(&up.uri()),
     )
     .spawn()
@@ -639,10 +984,10 @@ async fn unprobeable_socket_path_is_not_removed() {
     // If a directory sits where the socket should be, connect fails with an error other than refused/not-found, so it is not removed.
     let dir = tmp_dir();
     std::fs::create_dir_all(dir.join("run/aw.sock")).unwrap();
-    let r = Daemon::with_services(
+    let r = Daemon::with_paths(
         dp(&dir),
         Arc::new(MemoryStore::default()),
-        0,
+        me(0),
         services("http://127.0.0.1:1"),
     )
     .spawn()

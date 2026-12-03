@@ -18,8 +18,6 @@ use crate::paths;
 /// Error message shown to the user.
 pub type CliResult<T = ()> = Result<T, String>;
 
-pub const DEFAULT_PORT: u16 = 7777;
-
 #[derive(Parser)]
 #[command(
     name = "aw",
@@ -87,11 +85,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum DaemonCmd {
-    /// Run the proxy and management socket (stop with Ctrl-C)
-    Run {
-        #[arg(long, default_value_t = DEFAULT_PORT)]
-        port: u16,
-    },
+    /// Run the proxy and management socket (stop with Ctrl-C); the port comes from config.toml
+    Run,
 }
 
 /// Sends a request to the daemon and turns errors reported by the daemon into `Err`.
@@ -133,26 +128,21 @@ pub fn run(cli: Cli) -> CliResult {
         Command::Unlink { name, env_file } => link::run_unlink(&name, &env_file),
         Command::Log { key, project, n } => log::run(key, project, n),
         Command::Daemon {
-            action: DaemonCmd::Run { port },
-        } => run_daemon(port),
+            action: DaemonCmd::Run,
+        } => run_daemon(),
     }
 }
 
-fn run_daemon(port: u16) -> CliResult {
-    use std::sync::Arc;
-    let dirs = crate::platform::system_paths();
+fn run_daemon() -> CliResult {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;
-    crate::paths::ensure_dir(&dirs.data_dir)
-        .map_err(|e| format!("cannot create data directory: {e}"))?;
-    let vault = crate::vault::VaultStore::open(&dirs.vault_key(), &dirs.vault())
-        .map_err(|e| format!("cannot open vault: {e}"))?;
-    let daemon = crate::daemon::Daemon::new(dirs.clone(), Arc::new(vault), port);
+    let daemon = crate::daemon::Daemon::system().map_err(|e| e.to_string())?;
     println!(
-        "proxy 127.0.0.1:{port} · socket {}",
-        dirs.socket().display()
+        "proxy 127.0.0.1:{} · socket {}",
+        daemon.port(),
+        daemon.socket_path().display()
     );
     rt.block_on(daemon.run()).map_err(|e| e.to_string())
 }

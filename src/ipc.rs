@@ -127,6 +127,8 @@ pub enum Response {
     Linked {
         token: String,
         created: bool,
+        /// Proxy port the daemon actually listens on (the CLI cannot read config.toml).
+        port: u16,
     },
     Unlinked(bool),
     Calls(Vec<CallRecord>),

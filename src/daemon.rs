@@ -3,6 +3,7 @@
 //! The proxy and the management socket share one `TokenStore`, so the result of `Link` is visible to the proxy immediately.
 //! Management socket responses never contain a key value.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
@@ -19,20 +20,24 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::calllog::{CallLog, LogFilter};
 use crate::check::{CheckOutcome, check_key};
+use crate::config::{ConfigError, DaemonConfig};
 use crate::ipc::{MAX_LINE, Request, Response, TokenBindingView};
 use crate::meta_store::{MetaStore, StoreError};
 use crate::model::{CheckRecord, CheckStatus, HistoryKind, KeyMeta, KeyName, Usage, hint_of};
 use crate::paths::{self, DaemonPaths};
 use crate::proxy::{self, ProxyState, ServiceLookup};
 use crate::ratelimit::RateLimiter;
-use crate::secret_store::SecretStore;
+use crate::secret_store::{self, SecretStore};
 use crate::services::builtin;
 use crate::tokens::TokenStore;
+use crate::vault::VaultStore;
 
 const PER_MINUTE: u32 = 120;
 const PER_DAY: u32 = 5000;
 /// Time allowed to receive one request line
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sent to a peer whose uid is not in `allowed_uids`.
+const NOT_ALLOWED: &str = "this user is not allowed to use apiward";
 /// Time to wait for in-flight work on shutdown
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -46,6 +51,10 @@ pub enum DaemonError {
     },
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("cannot open vault: {0}")]
+    Vault(#[source] secret_store::StoreError),
     #[error("cannot open call history file: {0}")]
     Log(#[source] io::Error),
     #[error("cannot open proxy port (127.0.0.1:{port}): {source}")]
@@ -60,6 +69,8 @@ pub enum DaemonError {
         #[source]
         source: io::Error,
     },
+    #[error("socket directory does not exist ({0}); run `sudo aw install`")]
+    RunDirMissing(PathBuf),
     #[error("daemon is already running ({0})")]
     AlreadyRunning(PathBuf),
     #[error("cannot wait for shutdown signal: {0}")]
@@ -69,7 +80,7 @@ pub enum DaemonError {
 pub struct Daemon {
     paths: DaemonPaths,
     secrets: Arc<dyn SecretStore>,
-    port: u16,
+    config: DaemonConfig,
     services: ServiceLookup,
 }
 
@@ -105,8 +116,13 @@ impl DaemonHandle {
 
 /// Everything needed to handle management requests.
 struct Ctx {
+    paths: DaemonPaths,
+    config: DaemonConfig,
+    /// Proxy port actually bound (reported by `Link`).
+    port: u16,
     secrets: Arc<dyn SecretStore>,
-    meta: Mutex<MetaStore>,
+    /// Per-owner metadata stores, opened on first use.
+    metas: Mutex<HashMap<u32, Arc<Mutex<MetaStore>>>>,
     tokens: Arc<RwLock<TokenStore>>,
     log: Arc<CallLog>,
     services: ServiceLookup,
@@ -116,42 +132,80 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// std lock: never held across an `.await`.
-    fn meta(&self) -> MutexGuard<'_, MetaStore> {
-        self.meta.lock().unwrap_or_else(|e| e.into_inner())
+    /// The owner's metadata store (`users/<uid>/keys.toml`), opened and cached on first use.
+    fn meta(&self, owner: u32) -> Result<Arc<Mutex<MetaStore>>, String> {
+        let mut metas = self.metas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = metas.get(&owner) {
+            return Ok(m.clone());
+        }
+        let users = self.paths.data_dir.join("users");
+        let dir = self.paths.user_dir(owner);
+        paths::ensure_dir(&users)
+            .and_then(|()| paths::ensure_dir(&dir))
+            .map_err(|e| format!("cannot prepare user directory ({}): {e}", dir.display()))?;
+        let store = MetaStore::open(&dir).map_err(|e| e.to_string())?;
+        let m = Arc::new(Mutex::new(store));
+        metas.insert(owner, m.clone());
+        Ok(m)
     }
 }
 
-impl Daemon {
-    pub fn new(paths: DaemonPaths, secrets: Arc<dyn SecretStore>, port: u16) -> Daemon {
-        Daemon::with_services(paths, secrets, port, Arc::new(builtin))
-    }
+/// std lock: never held across an `.await`.
+fn lock(m: &Mutex<MetaStore>) -> MutexGuard<'_, MetaStore> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-    /// For tests: swaps in service definitions (upstreams).
-    pub fn with_services(
+impl Daemon {
+    /// Daemon over explicit locations. Used by `system()` and by tests (temp paths).
+    pub fn with_paths(
         paths: DaemonPaths,
         secrets: Arc<dyn SecretStore>,
-        port: u16,
+        config: DaemonConfig,
         services: ServiceLookup,
     ) -> Daemon {
         Daemon {
             paths,
             secrets,
-            port,
+            config,
             services,
         }
+    }
+
+    /// Production daemon: fixed system paths, `config.toml`, the encrypted vault, builtin services.
+    pub fn system() -> Result<Daemon, DaemonError> {
+        let paths = crate::platform::system_paths();
+        let config = DaemonConfig::load(&paths.config())?;
+        let vault =
+            VaultStore::open(&paths.vault_key(), &paths.vault()).map_err(DaemonError::Vault)?;
+        Ok(Daemon::with_paths(
+            paths,
+            Arc::new(vault),
+            config,
+            Arc::new(builtin),
+        ))
+    }
+
+    /// Proxy port from the config (0 lets the OS choose, for tests).
+    pub fn port(&self) -> u16 {
+        self.config.port
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.paths.socket()
     }
 
     /// Opens the proxy and the management socket and runs them in the background.
     pub async fn spawn(self) -> Result<DaemonHandle, DaemonError> {
         let paths = self.paths;
-        for dir in [&paths.data_dir, &paths.run_dir] {
-            paths::ensure_dir(dir).map_err(|source| DaemonError::Home {
-                path: dir.clone(),
-                source,
-            })?;
+        let port = self.config.port;
+        // The installer owns the socket directory (0755); the daemon never creates or chmods it.
+        if !paths.run_dir.is_dir() {
+            return Err(DaemonError::RunDirMissing(paths.run_dir.clone()));
         }
-        let meta = MetaStore::open(&paths.data_dir)?;
+        paths::ensure_dir(&paths.data_dir).map_err(|source| DaemonError::Home {
+            path: paths.data_dir.clone(),
+            source,
+        })?;
         let tokens = Arc::new(RwLock::new(TokenStore::open(&paths.data_dir)?));
         let log = Arc::new(CallLog::open(&paths.data_dir).map_err(DaemonError::Log)?);
         let http = proxy::http_client();
@@ -160,7 +214,7 @@ impl Daemon {
         let socket_path = paths.socket();
         let unix = bind_socket(&socket_path)?;
         let tcp = async {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await?;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
             let addr = listener.local_addr()?;
             Ok::<_, io::Error>((listener, addr))
         };
@@ -169,10 +223,7 @@ impl Daemon {
             Err(source) => {
                 drop(unix);
                 let _ = std::fs::remove_file(&socket_path);
-                return Err(DaemonError::Bind {
-                    port: self.port,
-                    source,
-                });
+                return Err(DaemonError::Bind { port, source });
             }
         };
 
@@ -185,8 +236,11 @@ impl Daemon {
             http: http.clone(),
         };
         let ctx = Arc::new(Ctx {
+            paths,
+            config: self.config,
+            port: proxy_addr.port(),
             secrets: self.secrets,
-            meta: Mutex::new(meta),
+            metas: Mutex::new(HashMap::new()),
             tokens,
             log,
             services: self.services,
@@ -222,7 +276,8 @@ impl Daemon {
     }
 }
 
-/// Removes a stale socket file and creates a fresh one with mode 0600.
+/// Removes a stale socket file and creates a fresh one with mode 0666.
+/// Anyone may connect; each connection is authorized by the peer's uid.
 /// Does not remove it if another daemon is listening on that socket.
 fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     let err = |source| DaemonError::Socket {
@@ -245,7 +300,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
         }
     }
     let listener = UnixListener::bind(path).map_err(err)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).map_err(err)?;
     Ok(listener)
 }
 
@@ -262,8 +317,18 @@ async fn accept_loop(listener: UnixListener, ctx: Arc<Ctx>, mut stopped: watch::
     }
 }
 
-/// One connection: read a line, write a line, close.
+/// One connection: check the peer, read a line, write a line, close.
 async fn serve_conn(ctx: Arc<Ctx>, mut stream: UnixStream) {
+    // The owner of every operation is the kernel-reported uid of the connecting process.
+    let owner = match stream.peer_cred() {
+        Ok(cred) => cred.uid(),
+        Err(_) => return,
+    };
+    if !ctx.config.is_allowed(owner) {
+        // Refuse before reading anything: the request may carry a key value.
+        write_response(&mut stream, &Response::error(NOT_ALLOWED)).await;
+        return;
+    }
     let line = match tokio::time::timeout(REQUEST_TIMEOUT, read_line(&mut stream)).await {
         Ok(Ok(line)) => line,
         _ => return,
@@ -273,13 +338,17 @@ async fn serve_conn(ctx: Arc<Ctx>, mut stream: UnixStream) {
         Some(line) => match serde_json::from_slice::<Request>(&line) {
             Ok(req) => {
                 drop(line);
-                handle(&ctx, req).await
+                handle(&ctx, owner, req).await
             }
             // serde error text can echo the input, so it is not exposed.
             Err(_) => Response::error("invalid request format"),
         },
     };
-    let mut out = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+    write_response(&mut stream, &resp).await;
+}
+
+async fn write_response(stream: &mut UnixStream, resp: &Response) {
+    let mut out = serde_json::to_vec(resp).unwrap_or_else(|_| {
         r#"{"error":{"message":"could not build response"}}"#
             .as_bytes()
             .to_vec()
@@ -320,7 +389,7 @@ async fn read_line(stream: &mut UnixStream) -> io::Result<Option<Zeroizing<Vec<u
 
 type Outcome = Result<Response, String>;
 
-async fn handle(ctx: &Ctx, req: Request) -> Response {
+async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
     let result = match req {
         Request::Add {
             name,
@@ -336,21 +405,19 @@ async fn handle(ctx: &Ctx, req: Request) -> Response {
                 memo,
                 skip_check,
             };
-            add(ctx, &name, secret, new).await
+            add(ctx, owner, &name, secret, new).await
         }
-        Request::List => Ok(Response::Keys(ctx.meta().list())),
-        Request::Show { name } => show(ctx, &name),
-        Request::Check { name } => check(ctx, name.as_deref()).await,
-        Request::Link { name, project } => link(ctx, &name, project).await,
-        Request::Unlink { name, project } => unlink(ctx, &name, project).await,
+        Request::List => ctx.meta(owner).map(|m| Response::Keys(lock(&m).list())),
+        Request::Show { name } => show(ctx, owner, &name),
+        Request::Check { name } => check(ctx, owner, name.as_deref()).await,
+        Request::Link { name, project } => link(ctx, owner, &name, project).await,
+        Request::Unlink { name, project } => unlink(ctx, owner, &name, project).await,
         Request::Log {
             key,
             project,
             limit,
         } => {
             let log = ctx.log.clone();
-            // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
-            let owner = crate::platform::current_uid();
             let filter = LogFilter {
                 owner,
                 key,
@@ -374,10 +441,11 @@ fn not_registered(name: &KeyName) -> String {
     format!("key not registered: {name}")
 }
 
-/// Whether the name is well-formed and registered.
-fn registered(ctx: &Ctx, name: &str) -> Result<KeyName, String> {
+/// Whether the name is well-formed and registered for this owner.
+fn registered(ctx: &Ctx, owner: u32, name: &str) -> Result<KeyName, String> {
     let name = parse_name(name)?;
-    if ctx.meta().get(&name).is_none() {
+    let meta = ctx.meta(owner)?;
+    if lock(&meta).get(&name).is_none() {
         return Err(not_registered(&name));
     }
     Ok(name)
@@ -390,16 +458,17 @@ struct NewKey {
     skip_check: bool,
 }
 
-async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> Outcome {
+async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: NewKey) -> Outcome {
     let _op = ctx.ops.lock().await;
     let name = parse_name(name)?;
+    let meta_store = ctx.meta(owner)?;
     let svc = (ctx.services)(&name.service).ok_or_else(|| {
         format!(
             "unknown service: {} (custom services are not supported yet)",
             name.service
         )
     })?;
-    if ctx.meta().get(&name).is_some() {
+    if lock(&meta_store).get(&name).is_some() {
         return Err(format!("already registered: {name}; use rotate"));
     }
 
@@ -418,8 +487,6 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
 
     let hint = hint_of(&secret);
     let secrets = ctx.secrets.clone();
-    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
-    let owner = crate::platform::current_uid();
     let key = name.clone();
     // The key value is used and wiped inside this closure.
     match tokio::task::spawn_blocking(move || secrets.set(owner, &key, &secret)).await {
@@ -441,7 +508,7 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
         last_check: checked.as_ref().map(|c| c.record.clone()),
     };
     let saved = {
-        let mut m = ctx.meta();
+        let mut m = lock(&meta_store);
         m.upsert(meta).and_then(|()| {
             m.record(&name, HistoryKind::Added, "added")?;
             if let Some(c) = &checked {
@@ -453,8 +520,6 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     if let Err(e) = saved {
         // Without metadata, the key is not kept either.
         let secrets = ctx.secrets.clone();
-        // Interim owner until per-peer owners land (plan 2 tasks 4/5).
-        let owner = crate::platform::current_uid();
         let key = name.clone();
         let _ = tokio::task::spawn_blocking(move || secrets.delete(owner, &key)).await;
         return Err(e.to_string());
@@ -462,11 +527,12 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     Ok(Response::Ok)
 }
 
-fn show(ctx: &Ctx, name: &str) -> Outcome {
+fn show(ctx: &Ctx, owner: u32, name: &str) -> Outcome {
     let name = parse_name(name)?;
-    let meta = ctx.meta().get(&name).ok_or_else(|| not_registered(&name))?;
-    // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
-    let owner = crate::platform::current_uid();
+    let store = ctx.meta(owner)?;
+    let meta = lock(&store)
+        .get(&name)
+        .ok_or_else(|| not_registered(&name))?;
     let tokens = ctx
         .tokens
         .read()
@@ -493,13 +559,11 @@ fn error_outcome(message: &str) -> CheckOutcome {
     }
 }
 
-async fn check_one(ctx: &Ctx, name: &KeyName) -> CheckOutcome {
+async fn check_one(ctx: &Ctx, owner: u32, name: &KeyName) -> CheckOutcome {
     let Some(svc) = (ctx.services)(&name.service) else {
         return error_outcome("error: unknown service");
     };
     let secrets = ctx.secrets.clone();
-    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
-    let owner = crate::platform::current_uid();
     let key = name.clone();
     match tokio::task::spawn_blocking(move || secrets.get(owner, &key)).await {
         Ok(Ok(Some(secret))) => check_key(&ctx.http, &svc, &secret).await,
@@ -508,17 +572,22 @@ async fn check_one(ctx: &Ctx, name: &KeyName) -> CheckOutcome {
     }
 }
 
-async fn check(ctx: &Ctx, name: Option<&str>) -> Outcome {
+async fn check(ctx: &Ctx, owner: u32, name: Option<&str>) -> Outcome {
     let _op = ctx.ops.lock().await;
+    let meta_store = ctx.meta(owner)?;
     let names = match name {
-        Some(n) => vec![registered(ctx, n)?],
-        None => ctx.meta().list().into_iter().map(|m| m.name).collect(),
+        Some(n) => vec![registered(ctx, owner, n)?],
+        None => lock(&meta_store)
+            .list()
+            .into_iter()
+            .map(|m| m.name)
+            .collect(),
     };
     let mut results = Vec::with_capacity(names.len());
     for name in names {
-        let out = check_one(ctx, &name).await;
+        let out = check_one(ctx, owner, &name).await;
         {
-            let mut m = ctx.meta();
+            let mut m = lock(&meta_store);
             if let Some(mut meta) = m.get(&name) {
                 meta.last_check = Some(out.record.clone());
                 // The github expiry date is filled in only when the user left it empty.
@@ -535,12 +604,11 @@ async fn check(ctx: &Ctx, name: Option<&str>) -> Outcome {
     Ok(Response::Checked(results))
 }
 
-async fn link(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
+async fn link(ctx: &Ctx, owner: u32, name: &str, project: PathBuf) -> Outcome {
     let _op = ctx.ops.lock().await;
-    let name = registered(ctx, name)?;
+    let name = registered(ctx, owner, name)?;
+    let meta_store = ctx.meta(owner)?;
     let (token, created) = {
-        // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
-        let owner = crate::platform::current_uid();
         let mut tokens = ctx.tokens.write().unwrap_or_else(|e| e.into_inner());
         let existed = tokens
             .for_key(owner, &name)
@@ -552,7 +620,7 @@ async fn link(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
         (binding.token, !existed)
     };
     {
-        let mut m = ctx.meta();
+        let mut m = lock(&meta_store);
         m.add_usage(
             &name,
             Usage::Project {
@@ -569,14 +637,17 @@ async fn link(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
             .map_err(|e| e.to_string())?;
         }
     }
-    Ok(Response::Linked { token, created })
+    Ok(Response::Linked {
+        token,
+        created,
+        port: ctx.port,
+    })
 }
 
-async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
+async fn unlink(ctx: &Ctx, owner: u32, name: &str, project: PathBuf) -> Outcome {
     let _op = ctx.ops.lock().await;
     let name = parse_name(name)?;
-    // Interim owner (ruling R2): Task 5 replaces this with the connecting peer's uid.
-    let owner = crate::platform::current_uid();
+    let meta_store = ctx.meta(owner)?;
     let removed = ctx
         .tokens
         .write()
@@ -584,7 +655,7 @@ async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
         .revoke(owner, &name, &project)
         .map_err(|e| e.to_string())?;
     if removed {
-        let mut m = ctx.meta();
+        let mut m = lock(&meta_store);
         let recorded = match m.get(&name) {
             // Usage = the project the token was issued for. The token is gone, so the usage is removed too.
             Some(mut meta) => {
