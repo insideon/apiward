@@ -11,6 +11,7 @@ pub enum ModelError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct KeyName {
     pub service: String,
     pub label: String,
@@ -40,6 +41,19 @@ impl KeyName {
             service: service.to_string(),
             label: label.to_string(),
         })
+    }
+}
+
+impl TryFrom<String> for KeyName {
+    type Error = ModelError;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        KeyName::parse(&s)
+    }
+}
+
+impl From<KeyName> for String {
+    fn from(n: KeyName) -> String {
+        n.to_string()
     }
 }
 
@@ -95,9 +109,12 @@ pub struct KeyMeta {
     pub name: KeyName,
     pub issued_at: NaiveDate,
     pub expires_at: Option<NaiveDate>,
+    #[serde(default)]
     pub memo: String,
     pub hint: String,
+    #[serde(default)]
     pub usages: Vec<Usage>,
+    #[serde(default)]
     pub history: Vec<HistoryEvent>,
     pub last_check: Option<CheckRecord>,
 }
@@ -184,5 +201,29 @@ mod tests {
         let s = serde_json::to_string(&meta).unwrap();
         let back: KeyMeta = serde_json::from_str(&s).unwrap();
         assert_eq!(back, meta);
+    }
+
+    #[test]
+    fn key_name_serializes_as_string() {
+        let n = KeyName::parse("openai/prod").unwrap();
+        assert_eq!(serde_json::to_string(&n).unwrap(), "\"openai/prod\"");
+        let back: KeyName = serde_json::from_str("\"openai/prod\"").unwrap();
+        assert_eq!(back, n);
+    }
+
+    #[test]
+    fn key_name_deserialize_validates() {
+        for bad in ["../x", "Openai/prod", "openai/", "openai"] {
+            let r: Result<KeyName, _> = serde_json::from_str(&format!("\"{bad}\""));
+            assert!(r.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn key_meta_missing_optional_fields_defaults() {
+        let json = r#"{"name":"openai/prod","issued_at":"2026-12-03","expires_at":null,"hint":"1234","last_check":null}"#;
+        let m: KeyMeta = serde_json::from_str(json).unwrap();
+        assert_eq!(m.memo, "");
+        assert!(m.usages.is_empty() && m.history.is_empty());
     }
 }
