@@ -1,6 +1,9 @@
 pub mod calllog;
 pub mod check;
+pub mod cli;
+pub mod clipboard;
 pub mod daemon;
+pub mod dotenv;
 pub mod ipc;
 pub mod meta_store;
 pub mod model;

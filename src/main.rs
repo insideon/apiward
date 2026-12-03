@@ -1,3 +1,3 @@
 fn main() {
-    println!("apiward");
+    std::process::exit(apiward::cli::main());
 }

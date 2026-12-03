@@ -1,0 +1,48 @@
+use assert_cmd::Command;
+
+fn aw(home: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("aw").unwrap();
+    c.env("APIWARD_HOME", home).env_remove("APIWARD_PORT");
+    c
+}
+
+#[test]
+fn cli_reports_daemon_not_running() {
+    let d = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["list"],
+        vec!["check", "--all"],
+        vec!["log"],
+        vec!["show", "openai/prod"],
+    ] {
+        aw(d.path())
+            .args(&args)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("aw 데몬이 실행 중이 아닙니다"));
+    }
+}
+
+#[test]
+fn link_without_tty_or_yes_refuses_before_touching_anything() {
+    let d = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    aw(d.path())
+        .current_dir(proj.path())
+        .args(["link", "openai/prod"])
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("--yes"));
+    assert!(!proj.path().join(".env").exists());
+}
+
+#[test]
+fn unknown_service_is_a_clean_error() {
+    let d = tempfile::tempdir().unwrap();
+    aw(d.path())
+        .args(["add", "nope/x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("알 수 없는 서비스"));
+}
