@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::write_atomic;
 
-const DEFAULT_PORT: u16 = 7777;
+pub const DEFAULT_PORT: u16 = 7777;
 
 fn default_port() -> u16 {
     DEFAULT_PORT

@@ -2,6 +2,7 @@
 
 pub mod add;
 pub mod check;
+pub mod install;
 pub mod link;
 pub mod list;
 pub mod log;
@@ -76,6 +77,14 @@ pub enum Command {
         #[arg(short = 'n', default_value_t = 50)]
         n: usize,
     },
+    /// Install the system daemon (run with sudo; also upgrades)
+    Install,
+    /// Stop and remove the system daemon (run with sudo)
+    Uninstall {
+        /// Also delete all data (stored keys), the socket folder and the _apiward account
+        #[arg(long)]
+        purge: bool,
+    },
     /// Manage the daemon
     Daemon {
         #[command(subcommand)]
@@ -140,6 +149,8 @@ pub fn run(cli: Cli) -> CliResult {
         } => link::run_link(&name, &env_file, host, yes),
         Command::Unlink { name, env_file } => link::run_unlink(&name, &env_file),
         Command::Log { key, project, n } => log::run(key, project, n),
+        Command::Install => install::run_install(),
+        Command::Uninstall { purge } => install::run_uninstall(purge),
         Command::Daemon {
             action: DaemonCmd::Run,
         } => run_daemon(),
