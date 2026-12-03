@@ -123,7 +123,8 @@ impl ServiceDef {
         let token = match self.auth {
             AuthStyle::Bearer => {
                 let (scheme, rest) = v.split_once(char::is_whitespace)?;
-                if !scheme.eq_ignore_ascii_case("bearer") {
+                if !(scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token"))
+                {
                     return None;
                 }
                 rest.trim()
@@ -350,6 +351,18 @@ mod tests {
         s.apply_key(&mut h, "sk-real");
         assert_eq!(h.get(AUTHORIZATION).unwrap(), "Bearer sk-real");
         assert_eq!(h.get_all(AUTHORIZATION).iter().count(), 1);
+    }
+
+    #[test]
+    fn github_accepts_token_scheme() {
+        let s = builtin("github").unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(AUTHORIZATION, HeaderValue::from_static("token aw_ph_x"));
+        assert_eq!(s.extract_token(&h).as_deref(), Some("aw_ph_x"));
+        h.insert(AUTHORIZATION, HeaderValue::from_static("TOKEN aw_ph_x"));
+        assert_eq!(s.extract_token(&h).as_deref(), Some("aw_ph_x"));
+        s.apply_key(&mut h, "ghp_real");
+        assert_eq!(h.get(AUTHORIZATION).unwrap(), "Bearer ghp_real");
     }
 
     #[test]
