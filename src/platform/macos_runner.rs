@@ -10,12 +10,31 @@ use std::time::Duration;
 
 use super::macos_install::{Cmd, Runner};
 
+/// The only environment child commands get.
+const SAFE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 pub struct SystemRunner;
+
+/// Opens `path` as a directory without following a symlink at the last
+/// component, so ownership and mode changes go to that exact directory.
+fn open_dir_nofollow(path: &Path) -> io::Result<fs::File> {
+    use nix::fcntl::OFlag;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(nix::libc::ELOOP) | Some(nix::libc::ENOTDIR) => {
+                io::Error::other("exists and is not a directory")
+            }
+            _ => e,
+        })
+}
 
 impl Runner for SystemRunner {
     fn run(&mut self, cmd: &Cmd, quiet: bool) -> io::Result<bool> {
         let mut c = Command::new(&cmd.program);
-        c.args(&cmd.args);
+        c.args(&cmd.args).env_clear().env("PATH", SAFE_PATH);
         if quiet {
             c.stdout(Stdio::null()).stderr(Stdio::null());
         }
@@ -30,20 +49,22 @@ impl Runner for SystemRunner {
         group: u32,
         fix_existing: bool,
     ) -> io::Result<()> {
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-                return Err(io::Error::other("exists and is not a directory"));
-            }
-            Ok(_) if !fix_existing => return Ok(()),
-            Ok(_) => {}
-            // Parents must already exist; created private, then handed over.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::DirBuilder::new().mode(0o700).create(path)?
-            }
+        let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e),
+        };
+        // Always open (even when nothing will change) so a symlink or file is refused.
+        let dir = open_dir_nofollow(path)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(io::Error::other("exists and is not a directory"));
         }
-        std::os::unix::fs::lchown(path, Some(owner), Some(group))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        if !created && !fix_existing {
+            return Ok(());
+        }
+        // fd-based: fchown / fchmod, never by path.
+        std::os::unix::fs::fchown(&dir, Some(owner), Some(group))?;
+        dir.set_permissions(fs::Permissions::from_mode(mode))
     }
 
     fn write_file(
@@ -132,6 +153,30 @@ mod tests {
         let link = d.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         assert!(r.ensure_dir(&link, 0o755, u, g, true).is_err());
+    }
+
+    #[test]
+    fn ensure_dir_never_touches_symlink_targets_or_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (u, g) = me();
+        let mut r = SystemRunner;
+        let target = d.path().join("secret");
+        fs::write(&target, "x").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for fix in [false, true] {
+            assert!(r.ensure_dir(&link, 0o755, u, g, fix).is_err());
+            assert!(r.ensure_dir(&target, 0o755, u, g, fix).is_err());
+        }
+        assert_eq!(mode(&target), 0o600);
+    }
+
+    #[test]
+    fn commands_run_with_a_fixed_environment() {
+        let mut r = SystemRunner;
+        let script = r#"test -z "$HOME" && test "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin"#;
+        assert!(r.run(&Cmd::new("/bin/sh", &["-c", script]), true).unwrap());
     }
 
     #[test]

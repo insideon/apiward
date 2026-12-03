@@ -48,8 +48,12 @@ pub enum InstallError {
     CommandFailed(Cmd),
     #[error("{what}: {source}")]
     Io { what: String, source: io::Error },
-    #[error("the daemon did not open {0} within 10 seconds; see /Library/Logs/apiward.log")]
-    SocketTimeout(PathBuf),
+    #[error(
+        "the daemon did not open {} within {} seconds; see {LOG_PATH}",
+        path.display(),
+        timeout.as_secs()
+    )]
+    SocketTimeout { path: PathBuf, timeout: Duration },
 }
 
 /// An external command.
@@ -301,6 +305,11 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         }
     }
 
+    // Check each parent before root creates or fixes anything inside it, so a
+    // folder another account controls is refused before root touches it.
+    steps.push(Step::CheckRootOnly(
+        Path::new(LIBEXEC_DIR).parent().expect("has parent").into(),
+    ));
     steps.push(Step::EnsureDir {
         path: LIBEXEC_DIR.into(),
         mode: 0o755,
@@ -308,6 +317,7 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         group: WHEEL,
         fix_existing: false,
     });
+    steps.push(Step::CheckRootOnly(LIBEXEC_DIR.into()));
     steps.push(Step::EnsureDir {
         path: BINARY_DIR.into(),
         mode: 0o755,
@@ -453,7 +463,10 @@ pub fn execute(steps: &[Step], runner: &mut impl Runner) -> Result<(), InstallEr
                 let mut waited = Duration::ZERO;
                 while !runner.socket_ready(path) {
                     if waited >= *timeout {
-                        return Err(InstallError::SocketTimeout(path.clone()));
+                        return Err(InstallError::SocketTimeout {
+                            path: path.clone(),
+                            timeout: *timeout,
+                        });
                     }
                     runner.sleep(SOCKET_POLL);
                     waited += SOCKET_POLL;
@@ -675,6 +688,7 @@ mod tests {
     fn tail_steps(uid: u32, gid: u32, config: &str) -> Vec<Step> {
         let paths = system_paths();
         vec![
+            Step::CheckRootOnly(p("/usr/local")),
             Step::EnsureDir {
                 path: p(LIBEXEC_DIR),
                 mode: 0o755,
@@ -682,6 +696,7 @@ mod tests {
                 group: 0,
                 fix_existing: false,
             },
+            Step::CheckRootOnly(p(LIBEXEC_DIR)),
             Step::EnsureDir {
                 path: p(BINARY_DIR),
                 mode: 0o755,
@@ -741,6 +756,43 @@ mod tests {
                 timeout: Duration::from_secs(10),
             },
         ]
+    }
+
+    #[test]
+    fn install_checks_each_parent_before_creating_child() {
+        let account = Account {
+            uid: 300,
+            gid: 300,
+            create_user: true,
+            create_group: true,
+        };
+        let config = DaemonConfig {
+            allowed_uids: vec![501],
+            port: 7777,
+        };
+        let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
+        let pos = |want: &Step| steps.iter().position(|s| s == want);
+        let checked = |path: &Path| pos(&Step::CheckRootOnly(path.to_path_buf()));
+        for (i, s) in steps.iter().enumerate() {
+            if let Step::EnsureDir { path, .. } = s
+                && path.starts_with("/usr/local")
+            {
+                let parent = path.parent().unwrap();
+                let c =
+                    checked(parent).unwrap_or_else(|| panic!("{} not checked", parent.display()));
+                assert!(
+                    c < i,
+                    "{} checked after creating {}",
+                    parent.display(),
+                    path.display()
+                );
+            }
+        }
+        let copy = steps
+            .iter()
+            .position(|s| matches!(s, Step::Run(c) if c.program == INSTALL))
+            .unwrap();
+        assert!(checked(Path::new(BINARY_PATH)).unwrap() < copy);
     }
 
     #[test]
@@ -1026,7 +1078,11 @@ mod tests {
             timeout: Duration::from_secs(1),
         }];
         let err = execute(&steps, &mut r).unwrap_err();
-        assert!(matches!(err, InstallError::SocketTimeout(_)));
+        assert!(matches!(err, InstallError::SocketTimeout { .. }));
+        assert_eq!(
+            err.to_string(),
+            "the daemon did not open /s within 1 seconds; see /Library/Logs/apiward.log"
+        );
         assert_eq!(r.log.len(), 10);
     }
 }
