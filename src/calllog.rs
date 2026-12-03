@@ -34,8 +34,15 @@ impl CallLog {
     pub fn open(dir: &Path) -> io::Result<Self> {
         crate::paths::ensure_dir(dir)?;
         let path = dir.join("calls.jsonl");
-        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
-        Ok(Self { path, file: Mutex::new(file) })
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Mutex::new(file),
+        })
     }
 
     pub fn append(&self, rec: &CallRecord) -> io::Result<()> {
@@ -98,8 +105,10 @@ mod tests {
         let log = CallLog::open(&d).unwrap();
         let t = Utc::now();
         log.append(&rec(t, "openai/prod", "/p/a")).unwrap();
-        log.append(&rec(t + Duration::seconds(1), "stripe/test", "/p/a")).unwrap();
-        log.append(&rec(t + Duration::seconds(2), "openai/prod", "/p/b")).unwrap();
+        log.append(&rec(t + Duration::seconds(1), "stripe/test", "/p/a"))
+            .unwrap();
+        log.append(&rec(t + Duration::seconds(2), "openai/prod", "/p/b"))
+            .unwrap();
 
         let all = log.read(&LogFilter::default(), 10).unwrap();
         assert_eq!(all.len(), 3);
@@ -109,16 +118,31 @@ mod tests {
         assert_eq!(log.read(&LogFilter::default(), 2).unwrap().len(), 2);
 
         let by_key = log
-            .read(&LogFilter { key: Some("openai/prod".into()), project: None }, 10)
+            .read(
+                &LogFilter {
+                    key: Some("openai/prod".into()),
+                    project: None,
+                },
+                10,
+            )
             .unwrap();
         assert_eq!(by_key.len(), 2);
         let by_proj = log
-            .read(&LogFilter { key: None, project: Some("/p/a".into()) }, 10)
+            .read(
+                &LogFilter {
+                    key: None,
+                    project: Some("/p/a".into()),
+                },
+                10,
+            )
             .unwrap();
         assert_eq!(by_proj.len(), 2);
         let both = log
             .read(
-                &LogFilter { key: Some("openai/prod".into()), project: Some("/p/a".into()) },
+                &LogFilter {
+                    key: Some("openai/prod".into()),
+                    project: Some("/p/a".into()),
+                },
                 10,
             )
             .unwrap();
@@ -145,7 +169,10 @@ mod tests {
         log.append(&rec(Utc::now(), "k/a", "/p")).unwrap();
         log.append(&rec(Utc::now(), "k/a", "/p")).unwrap();
         let f = d.join("calls.jsonl");
-        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(std::fs::read_to_string(&f).unwrap().lines().count(), 2);
     }
 
@@ -156,7 +183,10 @@ mod tests {
         log.append(&rec(Utc::now(), "k/a", "/p")).unwrap();
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(d.join("calls.jsonl")).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join("calls.jsonl"))
+                .unwrap();
             writeln!(f, "not json").unwrap();
         }
         log.append(&rec(Utc::now(), "k/b", "/p")).unwrap();

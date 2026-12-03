@@ -18,7 +18,11 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(per_minute: u32, per_day: u32) -> Self {
-        Self { per_minute, per_day, state: Mutex::new(HashMap::new()) }
+        Self {
+            per_minute,
+            per_day,
+            state: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Returns true and counts the call if allowed; a rejected call is not counted.
