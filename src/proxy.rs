@@ -188,8 +188,15 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     drop(key);
 
     let mut upstream_req = st.http.request(parts.method.clone(), url).headers(headers);
-    if body.size_hint().exact() != Some(0) {
-        upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    match body.size_hint().exact() {
+        Some(0) => {}
+        exact => {
+            // 크기를 아는 본문은 Content-Length를 유지해 chunked로 보내지 않는다.
+            if let Some(n) = exact {
+                upstream_req = upstream_req.header(header::CONTENT_LENGTH, n);
+            }
+            upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        }
     }
 
     let at = Utc::now();

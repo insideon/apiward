@@ -43,6 +43,7 @@ struct Harness {
     base: String,
     openai_token: String,
     anthropic_token: String,
+    github_token: String,
     /// 저장소에 값이 없는 키(`openai/gone`)에 묶인 토큰
     gone_token: String,
     dir: PathBuf,
@@ -74,6 +75,8 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
     let anthropic = KeyName::parse("anthropic/x").unwrap();
     let openai_token = tokens.issue(&openai, Path::new("/p")).unwrap().token;
     let anthropic_token = tokens.issue(&anthropic, Path::new("/p")).unwrap().token;
+    let github = KeyName::parse("github/x").unwrap();
+    let github_token = tokens.issue(&github, Path::new("/p")).unwrap().token;
     let gone = KeyName::parse("openai/gone").unwrap();
     let gone_token = tokens.issue(&gone, Path::new("/p")).unwrap().token;
 
@@ -84,6 +87,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
     };
     secrets.set(&openai, KEY).unwrap();
     secrets.set(&anthropic, "sk-ant-real").unwrap();
+    secrets.set(&github, "ghp_real").unwrap();
 
     let upstream = Url::parse(upstream).unwrap();
     let state = ProxyState {
@@ -93,7 +97,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         log: Arc::new(CallLog::open(&dir).unwrap()),
         services: Arc::new(move |id: &str| {
             builtin(id).map(|s| {
-                if s.id == "openai" {
+                if s.id == "openai" || s.id == "github" {
                     s.with_upstream(upstream.clone())
                 } else {
                     s
@@ -112,6 +116,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         base: format!("http://{addr}"),
         openai_token,
         anthropic_token,
+        github_token,
         gone_token,
         dir,
         client: reqwest::Client::new(),
@@ -629,4 +634,55 @@ async fn records_call_without_body_or_headers() {
     assert_eq!(rec["path"], "/v1/chat/completions");
     assert_eq!(rec["status"], 201);
     assert_eq!(rec["project"], "/p");
+}
+
+#[tokio::test]
+async fn github_token_scheme_is_rewritten_to_bearer() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(header("authorization", "Bearer ghp_real"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/github/user", h.base))
+        .header("authorization", format!("token {}", h.github_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn small_post_keeps_content_length_upstream() {
+    let up = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/x"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .post(format!("{}/openai/v1/x", h.base))
+        .header("authorization", format!("Bearer {}", h.openai_token))
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let reqs = up.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]
+            .headers
+            .get("content-length")
+            .map(|v| v.to_str().unwrap()),
+        Some("5")
+    );
+    assert!(reqs[0].headers.get("transfer-encoding").is_none());
 }
