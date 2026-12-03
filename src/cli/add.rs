@@ -4,7 +4,20 @@ use zeroize::Zeroizing;
 use super::{CliResult, call, prompt_line};
 use crate::ipc::Request;
 use crate::model::{KeyName, hint_of};
+use crate::platform::macos_install::BINARY_PATH;
 use crate::{clipboard, services};
+
+/// Warning for an `aw` that is not the root-owned installed copy.
+pub const NOT_INSTALLED_COPY: &str = "warning: this aw is not the installed copy (/usr/local/libexec/apiward/aw); anything that can replace it can capture the key you type";
+
+/// The warning to print when `exe` (canonicalized) is not `BINARY_PATH`, or
+/// could not be determined.
+pub fn installed_copy_warning(exe: Option<&std::path::Path>) -> Option<&'static str> {
+    match exe {
+        Some(p) if p == std::path::Path::new(BINARY_PATH) => None,
+        _ => Some(NOT_INSTALLED_COPY),
+    }
+}
 
 /// Accepts only `YYYY-MM-DD`.
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
@@ -43,6 +56,14 @@ pub fn run(name: &str, skip_check: bool) -> CliResult {
             "unknown service: {} (supported: openai, anthropic, github, stripe, slack)",
             key.service
         ));
+    }
+
+    // Release builds only: tests run the debug binary from target/.
+    if !cfg!(debug_assertions) {
+        let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+        if let Some(w) = installed_copy_warning(exe.as_deref()) {
+            eprintln!("{w}");
+        }
     }
 
     let raw = rpassword::prompt_password("Paste the new key: ")
@@ -88,6 +109,31 @@ mod tests {
         for bad in ["", "2026/12/03", "2026-13-01", "2026-02-30", "tomorrow"] {
             assert_eq!(parse_date(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn warns_unless_running_the_installed_copy() {
+        use std::path::Path;
+        assert_eq!(
+            installed_copy_warning(Some(Path::new("/usr/local/libexec/apiward/aw"))),
+            None
+        );
+        for exe in [
+            Some(Path::new("/Users/me/apiward/target/release/aw")),
+            Some(Path::new("/Users/me/.cargo/bin/aw")),
+            Some(Path::new("/usr/local/bin/aw")),
+            None,
+        ] {
+            assert_eq!(
+                installed_copy_warning(exe),
+                Some(NOT_INSTALLED_COPY),
+                "{exe:?}"
+            );
+        }
+        assert_eq!(
+            NOT_INSTALLED_COPY,
+            "warning: this aw is not the installed copy (/usr/local/libexec/apiward/aw); anything that can replace it can capture the key you type"
+        );
     }
 
     #[test]

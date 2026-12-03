@@ -75,8 +75,9 @@ pub fn run_install() -> CliResult {
     )
     .map_err(|e| install_error(e, "install"))?;
     println!(
-        "installed. apiward daemon is running as {}.",
-        service_account()
+        "installed. apiward daemon is running as {}. Use {} (the installed copy) from now on.",
+        service_account(),
+        macos_install::LINK_PATH
     );
     Ok(())
 }

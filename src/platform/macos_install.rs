@@ -22,6 +22,12 @@ pub const LIBEXEC_DIR: &str = "/usr/local/libexec";
 pub const BINARY_DIR: &str = "/usr/local/libexec/apiward";
 /// Installed daemon binary.
 pub const BINARY_PATH: &str = "/usr/local/libexec/apiward/aw";
+/// Folder for the `aw` command on PATH; created (root:wheel 0755) only if missing.
+pub const BIN_DIR: &str = "/usr/local/bin";
+/// Root-owned symlink to `BINARY_PATH`, so `aw` on PATH is the installed copy.
+pub const LINK_PATH: &str = "/usr/local/bin/aw";
+/// Folder holding the daemon log; must be root-only.
+pub const LOG_DIR: &str = "/Library/Logs";
 /// Daemon stderr log.
 pub const LOG_PATH: &str = "/Library/Logs/apiward.log";
 /// Programs run as root, by absolute path so `PATH` does not matter.
@@ -48,6 +54,12 @@ pub enum InstallError {
     CommandFailed(Cmd),
     #[error("{what}: {source}")]
     Io { what: String, source: io::Error },
+    #[error(
+        "{} already exists and is not a symlink to {}; apiward never replaces another tool. Move it away, then run sudo aw install again",
+        path.display(),
+        target.display()
+    )]
+    Occupied { path: PathBuf, target: PathBuf },
     #[error(
         "the daemon did not open {} within {} seconds; see {LOG_PATH}",
         path.display(),
@@ -108,6 +120,23 @@ pub enum Step {
     WriteFile {
         path: PathBuf,
         contents: String,
+        mode: u32,
+        owner: u32,
+        group: u32,
+    },
+    /// Fail with `Occupied` unless `path` is missing or already a symlink to
+    /// exactly `target`. Checked first so a conflict stops the install early.
+    CheckLinkFree { path: PathBuf, target: PathBuf },
+    /// Create the symlink `path` -> `target` if missing (never following or
+    /// replacing an existing entry); an exact existing symlink is kept;
+    /// anything else fails with `Occupied`.
+    Symlink { path: PathBuf, target: PathBuf },
+    /// Remove `path` only if it is a symlink to exactly `target`.
+    RemoveSymlink { path: PathBuf, target: PathBuf },
+    /// Create a regular file if missing (never following a symlink) and set
+    /// its owner and mode through the open file.
+    EnsureFile {
+        path: PathBuf,
         mode: u32,
         owner: u32,
         group: u32,
@@ -277,6 +306,10 @@ fn bootout_if_loaded() -> Step {
     }
 }
 
+fn link_step() -> (PathBuf, PathBuf) {
+    (LINK_PATH.into(), BINARY_PATH.into())
+}
+
 /// Steps for `aw install` (also used to upgrade: data is kept).
 pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonConfig) -> Vec<Step> {
     let paths = system_paths();
@@ -284,7 +317,12 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
     let user_rec = format!("/Users/{}", service_account());
     let uid = account.uid.to_string();
     let gid = account.gid.to_string();
-    let mut steps = Vec::new();
+    let (link, link_target) = link_step();
+    // Refuse before changing anything if `aw` on PATH belongs to another tool.
+    let mut steps = vec![Step::CheckLinkFree {
+        path: link.clone(),
+        target: link_target.clone(),
+    }];
 
     if account.create_group {
         steps.push(dscl_create(&group_rec, None));
@@ -333,6 +371,19 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
             &["-m", "0755", "-o", "root", "-g", "wheel", &src, BINARY_PATH],
         )));
     }
+    // `aw` on PATH -> the installed copy, so the key prompt runs root-owned code.
+    steps.push(Step::EnsureDir {
+        path: BIN_DIR.into(),
+        mode: 0o755,
+        owner: ROOT,
+        group: WHEEL,
+        fix_existing: false,
+    });
+    steps.push(Step::CheckRootOnly(BIN_DIR.into()));
+    steps.push(Step::Symlink {
+        path: link,
+        target: link_target,
+    });
 
     steps.push(Step::EnsureDir {
         path: paths.data_dir.clone(),
@@ -355,6 +406,13 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         owner: account.uid,
         group: account.gid,
     });
+    steps.push(Step::CheckRootOnly(LOG_DIR.into()));
+    steps.push(Step::EnsureFile {
+        path: LOG_PATH.into(),
+        mode: 0o640,
+        owner: account.uid,
+        group: account.gid,
+    });
     steps.push(Step::WriteFile {
         path: PLIST_PATH.into(),
         contents: launchd_plist(Path::new(BINARY_PATH)),
@@ -374,17 +432,22 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
     steps
 }
 
-/// Steps for `aw uninstall`; `purge` also deletes data, socket folder and account.
+/// Steps for `aw uninstall`; `purge` also deletes data, socket folder, log and account.
 pub fn uninstall_steps(purge: bool) -> Vec<Step> {
+    let paths = system_paths();
+    let (link, target) = link_step();
     let mut steps = vec![
         bootout_if_loaded(),
         Step::Remove(PLIST_PATH.into()),
+        Step::RemoveSymlink { path: link, target },
         Step::Remove(BINARY_DIR.into()),
+        // A stale socket would make the CLI say "not running" instead of "not installed".
+        Step::Remove(paths.socket()),
     ];
     if purge {
-        let paths = system_paths();
         steps.push(Step::Remove(paths.data_dir));
         steps.push(Step::Remove(paths.run_dir));
+        steps.push(Step::Remove(LOG_PATH.into()));
         for rec in ["Users", "Groups"] {
             let rec = format!("/{rec}/{}", service_account());
             steps.push(Step::RunIf {
@@ -417,10 +480,36 @@ pub trait Runner {
         group: u32,
     ) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
+    /// Creates a regular file if missing, without following a symlink, and sets
+    /// owner and mode through the open file. Refuses anything but a regular file.
+    fn ensure_file(&mut self, path: &Path, mode: u32, owner: u32, group: u32) -> io::Result<()>;
+    /// `Ok(Some(target))` for a symlink, `Ok(None)` for any other entry,
+    /// `NotFound` if nothing is there. Never follows the link.
+    fn read_link(&self, path: &Path) -> io::Result<Option<PathBuf>>;
+    /// Creates the symlink `path` -> `target`; fails if `path` already exists.
+    fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()>;
     /// (uid, st_mode) of `path`, not following symlinks.
     fn stat(&self, path: &Path) -> io::Result<(u32, u32)>;
     fn socket_ready(&mut self, path: &Path) -> bool;
     fn sleep(&mut self, d: Duration);
+}
+
+/// Whether `path` is already the symlink to `target` (`Ok(true)`), missing
+/// (`Ok(false)`), or something else (`Occupied`).
+fn link_present(runner: &impl Runner, path: &Path, target: &Path) -> Result<bool, InstallError> {
+    match runner.read_link(path) {
+        // Byte-exact: `Path` equality would ignore a trailing slash or `.` parts.
+        Ok(Some(t)) if t.as_os_str() == target.as_os_str() => Ok(true),
+        Ok(_) => Err(InstallError::Occupied {
+            path: path.into(),
+            target: target.into(),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(InstallError::Io {
+            what: format!("cannot inspect {}", path.display()),
+            source,
+        }),
+    }
 }
 
 /// Runs the steps in order and stops at the first failure.
@@ -456,6 +545,32 @@ pub fn execute(steps: &[Step], runner: &mut impl Runner) -> Result<(), InstallEr
             } => runner
                 .write_file(path, contents.as_bytes(), *mode, *owner, *group)
                 .map_err(io_err(format!("cannot write {}", path.display())))?,
+            Step::CheckLinkFree { path, target } => {
+                link_present(runner, path, target)?;
+            }
+            Step::Symlink { path, target } => {
+                if !link_present(runner, path, target)? {
+                    runner
+                        .symlink(target, path)
+                        .map_err(io_err(format!("cannot create {}", path.display())))?;
+                }
+            }
+            Step::RemoveSymlink { path, target } => {
+                // Another tool's `aw` (or nothing) is left alone.
+                if matches!(link_present(runner, path, target), Ok(true)) {
+                    runner
+                        .remove(path)
+                        .map_err(io_err(format!("cannot remove {}", path.display())))?;
+                }
+            }
+            Step::EnsureFile {
+                path,
+                mode,
+                owner,
+                group,
+            } => runner
+                .ensure_file(path, *mode, *owner, *group)
+                .map_err(io_err(format!("cannot prepare {}", path.display())))?,
             Step::Remove(path) => runner
                 .remove(path)
                 .map_err(io_err(format!("cannot remove {}", path.display())))?,
@@ -685,6 +800,13 @@ mod tests {
         run(DSCL, &a)
     }
 
+    fn link_check() -> Step {
+        Step::CheckLinkFree {
+            path: p("/usr/local/bin/aw"),
+            target: p(BINARY_PATH),
+        }
+    }
+
     fn tail_steps(uid: u32, gid: u32, config: &str) -> Vec<Step> {
         let paths = system_paths();
         vec![
@@ -719,6 +841,18 @@ mod tests {
                 ],
             ),
             Step::EnsureDir {
+                path: p("/usr/local/bin"),
+                mode: 0o755,
+                owner: 0,
+                group: 0,
+                fix_existing: false,
+            },
+            Step::CheckRootOnly(p("/usr/local/bin")),
+            Step::Symlink {
+                path: p("/usr/local/bin/aw"),
+                target: p(BINARY_PATH),
+            },
+            Step::EnsureDir {
                 path: paths.data_dir.clone(),
                 mode: 0o700,
                 owner: uid,
@@ -736,6 +870,13 @@ mod tests {
                 path: paths.config(),
                 contents: config.into(),
                 mode: 0o600,
+                owner: uid,
+                group: gid,
+            },
+            Step::CheckRootOnly(p("/Library/Logs")),
+            Step::EnsureFile {
+                path: p("/Library/Logs/apiward.log"),
+                mode: 0o640,
                 owner: uid,
                 group: gid,
             },
@@ -774,25 +915,34 @@ mod tests {
         let pos = |want: &Step| steps.iter().position(|s| s == want);
         let checked = |path: &Path| pos(&Step::CheckRootOnly(path.to_path_buf()));
         for (i, s) in steps.iter().enumerate() {
-            if let Step::EnsureDir { path, .. } = s
-                && path.starts_with("/usr/local")
-            {
-                let parent = path.parent().unwrap();
-                let c =
-                    checked(parent).unwrap_or_else(|| panic!("{} not checked", parent.display()));
-                assert!(
-                    c < i,
-                    "{} checked after creating {}",
-                    parent.display(),
-                    path.display()
-                );
-            }
+            // Everything root creates outside the _apiward-owned folders.
+            let path = match s {
+                Step::EnsureDir { path, .. } if path.starts_with("/usr/local") => path,
+                Step::Symlink { path, .. } | Step::EnsureFile { path, .. } => path,
+                _ => continue,
+            };
+            let parent = path.parent().unwrap();
+            let c = checked(parent).unwrap_or_else(|| panic!("{} not checked", parent.display()));
+            assert!(
+                c < i,
+                "{} checked after creating {}",
+                parent.display(),
+                path.display()
+            );
         }
         let copy = steps
             .iter()
             .position(|s| matches!(s, Step::Run(c) if c.program == INSTALL))
             .unwrap();
         assert!(checked(Path::new(BINARY_PATH)).unwrap() < copy);
+        // The link is made after the binary it points to exists.
+        let link = steps
+            .iter()
+            .position(|s| matches!(s, Step::Symlink { .. }))
+            .unwrap();
+        assert!(copy < link);
+        // A conflicting `aw` stops the install before anything changes.
+        assert_eq!(steps[0], link_check());
     }
 
     #[test]
@@ -809,6 +959,7 @@ mod tests {
         };
         let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
         let mut expected = vec![
+            link_check(),
             dscl(&["-create", "/Groups/_apiward"]),
             dscl(&["-create", "/Groups/_apiward", "PrimaryGroupID", "300"]),
             dscl(&["-create", "/Users/_apiward"]),
@@ -843,10 +994,13 @@ mod tests {
             port: 8080,
         };
         let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
-        assert_eq!(
-            steps,
-            tail_steps(310, 311, "allowed_uids = [502, 501]\nport = 8080\n")
-        );
+        let mut expected = vec![link_check()];
+        expected.extend(tail_steps(
+            310,
+            311,
+            "allowed_uids = [502, 501]\nport = 8080\n",
+        ));
+        assert_eq!(steps, expected);
 
         // Running the installed binary itself: nothing to copy.
         let steps = install_steps(&account, Path::new(BINARY_PATH), &config);
@@ -872,7 +1026,8 @@ mod tests {
         };
         let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
         assert!(!steps.contains(&dscl(&["-create", "/Groups/_apiward"])));
-        assert_eq!(steps[0], dscl(&["-create", "/Users/_apiward"]));
+        assert_eq!(steps[0], link_check());
+        assert_eq!(steps[1], dscl(&["-create", "/Users/_apiward"]));
         assert!(steps.contains(&dscl(&[
             "-create",
             "/Users/_apiward",
@@ -890,7 +1045,12 @@ mod tests {
                 then: Cmd::new(LAUNCHCTL, &["bootout", "system/dev.apiward.daemon"]),
             },
             Step::Remove(p(PLIST_PATH)),
+            Step::RemoveSymlink {
+                path: p("/usr/local/bin/aw"),
+                target: p(BINARY_PATH),
+            },
             Step::Remove(p(BINARY_DIR)),
+            Step::Remove(p("/Library/Application Support/apiward-run/aw.sock")),
         ];
         assert_eq!(uninstall_steps(false), common);
 
@@ -898,6 +1058,7 @@ mod tests {
         purge.extend([
             Step::Remove(paths.data_dir.clone()),
             Step::Remove(paths.run_dir.clone()),
+            Step::Remove(p("/Library/Logs/apiward.log")),
             Step::RunIf {
                 check: Cmd::new(DSCL, &[".", "-read", "/Users/_apiward"]),
                 then: Cmd::new(DSCL, &[".", "-delete", "/Users/_apiward"]),
@@ -916,6 +1077,8 @@ mod tests {
         log: Vec<String>,
         fail: Vec<String>,
         stat: Vec<(&'static str, u32, u32)>,
+        /// Existing entries for `read_link`: Some(target) = symlink, None = other entry.
+        links: HashMap<PathBuf, Option<PathBuf>>,
         ready_after: Option<usize>,
         polls: usize,
     }
@@ -955,6 +1118,26 @@ mod tests {
         }
         fn remove(&mut self, path: &Path) -> io::Result<()> {
             self.log.push(format!("rm {}", path.display()));
+            Ok(())
+        }
+        fn ensure_file(&mut self, path: &Path, mode: u32, o: u32, g: u32) -> io::Result<()> {
+            self.log
+                .push(format!("file {} {mode:o} {o}:{g}", path.display()));
+            Ok(())
+        }
+        fn read_link(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+            self.links
+                .get(path)
+                .cloned()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+        fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()> {
+            if self.links.contains_key(path) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            self.log
+                .push(format!("ln {} -> {}", path.display(), target.display()));
+            self.links.insert(path.into(), Some(target.into()));
             Ok(())
         }
         fn stat(&self, path: &Path) -> io::Result<(u32, u32)> {
@@ -1084,5 +1267,92 @@ mod tests {
             "the daemon did not open /s within 1 seconds; see /Library/Logs/apiward.log"
         );
         assert_eq!(r.log.len(), 10);
+    }
+
+    fn link_steps() -> Vec<Step> {
+        vec![
+            link_check(),
+            Step::Symlink {
+                path: p(LINK_PATH),
+                target: p(BINARY_PATH),
+            },
+        ]
+    }
+
+    #[test]
+    fn symlink_is_created_when_missing_and_kept_when_exact() {
+        let mut r = FakeRunner::default();
+        execute(&link_steps(), &mut r).unwrap();
+        assert_eq!(
+            r.log,
+            vec!["ln /usr/local/bin/aw -> /usr/local/libexec/apiward/aw"]
+        );
+        // Upgrade: the exact link already exists; nothing is changed.
+        r.log.clear();
+        execute(&link_steps(), &mut r).unwrap();
+        assert!(r.log.is_empty(), "{:?}", r.log);
+    }
+
+    #[test]
+    fn symlink_never_replaces_another_entry() {
+        for existing in [
+            None,                                       // a regular file (another tool's aw)
+            Some(p("/opt/homebrew/bin/aw")),            // a symlink elsewhere
+            Some(p("/usr/local/libexec/apiward/aw/")),  // not byte-exact
+            Some(p("/usr/local/libexec/./apiward/aw")), // not byte-exact
+        ] {
+            let mut r = FakeRunner::default();
+            r.links.insert(p(LINK_PATH), existing.clone());
+            // Checked first: the install stops before any later step runs.
+            let mut steps = link_steps();
+            steps.push(Step::Remove(p("/x")));
+            let err = execute(&steps, &mut r).unwrap_err();
+            assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
+            assert_eq!(
+                err.to_string(),
+                "/usr/local/bin/aw already exists and is not a symlink to /usr/local/libexec/apiward/aw; apiward never replaces another tool. Move it away, then run sudo aw install again"
+            );
+            assert!(r.log.is_empty(), "{existing:?}: {:?}", r.log);
+            // The Symlink step refuses on its own too (no CheckLinkFree before it).
+            let err = execute(&link_steps()[1..], &mut r).unwrap_err();
+            assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
+            assert_eq!(r.links[&p(LINK_PATH)], existing);
+        }
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_exact_symlink() {
+        let steps = vec![Step::RemoveSymlink {
+            path: p(LINK_PATH),
+            target: p(BINARY_PATH),
+        }];
+        let mut r = FakeRunner::default();
+        r.links.insert(p(LINK_PATH), Some(p(BINARY_PATH)));
+        execute(&steps, &mut r).unwrap();
+        assert_eq!(r.log, vec!["rm /usr/local/bin/aw"]);
+
+        for other in [None, Some(p("/opt/homebrew/bin/aw"))] {
+            let mut r = FakeRunner::default();
+            r.links.insert(p(LINK_PATH), other);
+            execute(&steps, &mut r).unwrap();
+            assert!(r.log.is_empty(), "{:?}", r.log);
+        }
+        // Missing is fine.
+        let mut r = FakeRunner::default();
+        execute(&steps, &mut r).unwrap();
+        assert!(r.log.is_empty());
+    }
+
+    #[test]
+    fn execute_ensure_file_passes_owner_and_mode() {
+        let mut r = FakeRunner::default();
+        let steps = vec![Step::EnsureFile {
+            path: p(LOG_PATH),
+            mode: 0o640,
+            owner: 300,
+            group: 300,
+        }];
+        execute(&steps, &mut r).unwrap();
+        assert_eq!(r.log, vec!["file /Library/Logs/apiward.log 640 300:300"]);
     }
 }

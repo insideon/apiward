@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -104,6 +104,45 @@ impl Runner for SystemRunner {
             Ok(m) if m.is_dir() => fs::remove_dir_all(path),
             Ok(_) => fs::remove_file(path),
         }
+    }
+
+    fn ensure_file(&mut self, path: &Path, mode: u32, owner: u32, group: u32) -> io::Result<()> {
+        use nix::fcntl::OFlag;
+        // No O_TRUNC: an existing log keeps its contents. O_NONBLOCK so a FIFO
+        // cannot hang the install; O_NOFOLLOW so a symlink is refused.
+        let f = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+            .open(path)
+            .map_err(|e| match e.raw_os_error() {
+                Some(nix::libc::ELOOP) => io::Error::other("it is a symlink"),
+                _ => e,
+            })?;
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::other("exists and is not a regular file"));
+        }
+        if m.nlink() != 1 {
+            return Err(io::Error::other("it has more than one hard link"));
+        }
+        // fd-based: fchown / fchmod, never by path.
+        std::os::unix::fs::fchown(&f, Some(owner), Some(group))?;
+        f.set_permissions(fs::Permissions::from_mode(mode))
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            fs::read_link(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()> {
+        // symlink(2) never follows or replaces `path`: it fails with EEXIST.
+        std::os::unix::fs::symlink(target, path)
     }
 
     fn stat(&self, path: &Path) -> io::Result<(u32, u32)> {
@@ -217,5 +256,65 @@ mod tests {
         assert_eq!(uid, me().0);
         assert_eq!(m & 0o170000, 0o040000);
         assert!(!r.socket_ready(&d.path().join("none.sock")));
+    }
+
+    #[test]
+    fn ensure_file_creates_fixes_and_refuses_non_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (u, g) = me();
+        let mut r = SystemRunner;
+        let log = d.path().join("apiward.log");
+        r.ensure_file(&log, 0o640, u, g).unwrap();
+        assert_eq!(mode(&log), 0o640);
+        // Existing file: contents kept, mode fixed.
+        fs::write(&log, "old line\n").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o666)).unwrap();
+        r.ensure_file(&log, 0o640, u, g).unwrap();
+        assert_eq!(mode(&log), 0o640);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "old line\n");
+
+        // A symlink is refused and its target untouched.
+        let target = d.path().join("secret");
+        fs::write(&target, "x").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.path().join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(r.ensure_file(&link, 0o644, u, g).is_err());
+        assert_eq!(mode(&target), 0o600);
+        // A dangling symlink is not followed to create its target.
+        let dangling = d.path().join("dangling.log");
+        std::os::unix::fs::symlink(d.path().join("made"), &dangling).unwrap();
+        assert!(r.ensure_file(&dangling, 0o644, u, g).is_err());
+        assert!(!d.path().join("made").exists());
+        // A hard link is refused.
+        let hard = d.path().join("hard.log");
+        fs::hard_link(&target, &hard).unwrap();
+        assert!(r.ensure_file(&hard, 0o644, u, g).is_err());
+        assert_eq!(mode(&target), 0o600);
+        // A directory is refused.
+        assert!(r.ensure_file(d.path(), 0o644, u, g).is_err());
+    }
+
+    #[test]
+    fn symlink_never_replaces_and_read_link_does_not_follow() {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = SystemRunner;
+        let link = d.path().join("aw");
+        let target = Path::new("/usr/local/libexec/apiward/aw");
+        assert_eq!(
+            r.read_link(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        r.symlink(target, &link).unwrap();
+        assert_eq!(r.read_link(&link).unwrap(), Some(target.to_path_buf()));
+        // Existing name: fails, link unchanged.
+        assert!(r.symlink(Path::new("/elsewhere"), &link).is_err());
+        assert_eq!(r.read_link(&link).unwrap(), Some(target.to_path_buf()));
+        // A regular file is reported as "not a symlink" and is not replaced.
+        let file = d.path().join("other");
+        fs::write(&file, "tool").unwrap();
+        assert_eq!(r.read_link(&file).unwrap(), None);
+        assert!(r.symlink(target, &file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "tool");
     }
 }

@@ -26,19 +26,22 @@ cargo build --release && sudo ./target/release/aw install
 `sudo aw install` needs administrator rights and does this:
 
 - copies the `aw` binary to `/usr/local/libexec/apiward/aw`, where your own account can't modify it;
+- links `/usr/local/bin/aw` to that copy (a root-owned symlink). If `/usr/local/bin/aw` already exists and is anything else, the install stops and leaves it alone;
 - creates the `_apiward` account if it doesn't exist;
 - creates the data folder `/Library/Application Support/apiward` (owned by `_apiward`);
+- creates the log file `/Library/Logs/apiward.log` (owned by `_apiward`);
 - registers and starts the launchd daemon `dev.apiward.daemon`, which runs at boot as `_apiward`;
 - adds you (the user who ran `sudo`) to the users allowed to use the daemon.
 
 Notes:
 
-- Build and install in one go, as above, and don't let an AI agent touch `target/` in between. Root copies whatever binary is there.
-- The install refuses to continue if any folder on the path to `/usr/local/libexec/apiward` (including `/usr/local`) isn't owned by root, is writable by anyone else, or is a symlink. This can happen on Intel Macs, where Homebrew owns `/usr/local`.
+- Build and install in one go, as above, and don't let an AI agent touch `target/` in between. Root copies whatever binary is there. `aw install` refuses a debug build.
+- The install refuses to continue if any folder on the path to `/usr/local/libexec/apiward` or `/usr/local/bin` (including `/usr/local`), or `/Library/Logs`, isn't owned by root, is writable by anyone else, or is a symlink. This can happen on Intel Macs, where Homebrew owns `/usr/local`.
+- After installing, run `aw` as `/usr/local/bin/aw`, the installed copy (make sure `which aw` prints that path), not `./target/release/aw` or a copy in `~/.cargo/bin`. Your own account, and so an AI agent running as you, can replace those copies, and a replaced `aw` can capture the key you type at `aw add`. `aw add` prints a warning when it is not the installed copy.
 - To upgrade, build again and rerun `sudo aw install`. Your keys and data are kept.
-- `sudo aw uninstall` stops the daemon and removes the binary and the launchd entry, but keeps your data. `sudo aw uninstall --purge` also deletes all keys and data and the `_apiward` account. It asks you to type `purge` first.
-- After installing, `aw` commands run as you, without sudo. The proxy listens on `127.0.0.1:7777` by default. The port and the list of allowed users are in `/Library/Application Support/apiward/config.toml`.
-- `aw` talks to the daemon through a socket and refuses to talk to a socket that `_apiward` doesn't own, so a fake daemon can't collect the keys you type. The daemon only serves users listed in `config.toml`, and each user only sees their own keys.
+- `sudo aw uninstall` stops the daemon and removes the binary, the `/usr/local/bin/aw` link (only if it is apiward's) and the launchd entry, but keeps your data. `sudo aw uninstall --purge` also deletes all keys and data, the log file and the `_apiward` account. It asks you to type `purge` first.
+- After installing, `aw` commands run as you, without sudo. The proxy listens on `127.0.0.1:7777` by default. The port and the list of allowed users are in `/Library/Application Support/apiward/config.toml`. Only root and `_apiward` can change that file, so edit it with sudo, then restart the daemon: `sudo launchctl kickstart -k system/dev.apiward.daemon`. A user you remove from the list can no longer use the daemon, and their placeholder tokens stop working.
+- `aw` talks to the daemon through a socket and refuses to talk to a socket that `_apiward` doesn't own, so a fake daemon can't collect the keys you type into the installed `aw`. That doesn't help if the `aw` you run has itself been replaced (see the note above and Known limits). The daemon only serves users listed in `config.toml`, and each user only sees their own keys.
 
 ## Usage
 
@@ -83,6 +86,7 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 - SDKs that can't change their base URL, and non-HTTP protocols, aren't supported.
 - Compressed upstream responses aren't supported. The proxy asks upstream for `accept-encoding: identity` and refuses a compressed response with a 502.
 - Redaction matches the key's exact bytes: the full key, and the first 16 characters of keys 20 characters or longer, even across stream chunks. A response that returns the key encoded differently (for example JSON-escaped) won't be redacted.
+- Anything that can change your shell setup or `PATH` (for example `~/.zshrc`, an alias, or a folder early in `PATH`), or read your clipboard, can capture a key while you enter it. An AI agent running as you can do both. Type `/usr/local/bin/aw add` in a terminal you trust, and clear the clipboard after pasting (`aw add` clears it if it still holds the key).
 - If your account has passwordless `sudo`, an AI agent running as you can become an administrator too, and apiward can't stop that.
 - An administrator (root) can always read the vault.
 - Until human confirmation is added, an agent running as your user can delete keys or register new ones through the daemon. It still can't read key values.
