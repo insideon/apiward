@@ -244,6 +244,7 @@ mod tests {
         let text = format!("{b:?}");
         assert!(text.contains(&format!("{}…", &b.token[..10])), "{text}");
         assert!(!text.contains(&b.token[..11]), "{text}");
+        assert!(!text.contains(&b.token), "{text}");
         assert!(text.contains("501") && text.contains("openai"), "{text}");
         std::fs::remove_dir_all(&d).unwrap();
     }

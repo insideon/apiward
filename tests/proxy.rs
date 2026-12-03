@@ -726,11 +726,15 @@ async fn owners_are_isolated() {
 
     let dir = tmp_dir();
     let name = KeyName::parse("openai/prod").unwrap();
+    // Owners differ from the test process's uid, so the result cannot come from current_uid().
+    let me = apiward::platform::current_uid();
+    let owner = me.wrapping_add(1000);
     let secrets = MemoryStore::default();
-    secrets.set(501, &name, "sk-owner-501").unwrap();
-    secrets.set(502, &name, "sk-owner-502").unwrap();
+    secrets.set(owner, &name, "sk-owner-main").unwrap();
+    secrets.set(owner + 1, &name, "sk-owner-other").unwrap();
+    secrets.set(me, &name, "sk-owner-decoy").unwrap();
     let mut tokens = TokenStore::open(&dir).unwrap();
-    let token = tokens.issue(501, &name, Path::new("/p")).unwrap().token;
+    let token = tokens.issue(owner, &name, Path::new("/p")).unwrap().token;
 
     let upstream = Url::parse(&up.uri()).unwrap();
     let state = ProxyState {
@@ -759,13 +763,14 @@ async fn owners_are_isolated() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(
         reqs[0].headers["authorization"].to_str().unwrap(),
-        "Bearer sk-owner-501"
+        "Bearer sk-owner-main"
     );
     for (_, v) in reqs[0].headers.iter() {
-        assert!(!v.to_str().unwrap_or("").contains("sk-owner-502"));
+        let v = v.to_str().unwrap_or("");
+        assert!(!v.contains("sk-owner-other") && !v.contains("sk-owner-decoy"));
     }
     // The call record carries the token's owner.
     let text = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap();
-    assert!(text.contains("\"owner\":501"), "{text}");
+    assert!(text.contains(&format!("\"owner\":{owner}")), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
