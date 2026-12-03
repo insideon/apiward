@@ -47,7 +47,10 @@ pub fn run(name: &str, skip_check: bool) -> CliResult {
 
     let raw = rpassword::prompt_password("새 키를 붙여 넣으세요: ")
         .map_err(|e| format!("키를 읽지 못했습니다: {e}"))?;
-    let secret = clean_secret(Zeroizing::new(raw))?;
+    let raw = Zeroizing::new(raw);
+    // 입력 직후 바로 지운다. 이후 질문에서 중단돼도 클립보드에 키가 남지 않는다.
+    clipboard::clear_if_equals(&raw);
+    let secret = clean_secret(raw)?;
 
     let today = Local::now().date_naive();
     let issued_at = ask_date(&format!("발급일 [{today}]: "), Some(today))?.unwrap_or(today);
@@ -57,13 +60,12 @@ pub fn run(name: &str, skip_check: bool) -> CliResult {
     let hint = hint_of(&secret);
     let result = call(&Request::Add {
         name: key.to_string(),
-        secret: secret.clone(),
+        secret,
         issued_at,
         expires_at,
         memo,
         skip_check,
     });
-    clipboard::clear_if_equals(&secret);
     result?;
     println!("✓ {key} 등록 완료 (끝자리 {hint})");
     Ok(())
