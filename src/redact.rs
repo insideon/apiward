@@ -36,6 +36,13 @@ impl Redactor {
         }
     }
 
+    /// `data` 안에 가릴 대상이 하나라도 있는지 (헤더 값 검사용).
+    pub fn contains_secret(&self, data: &[u8]) -> bool {
+        self.patterns
+            .iter()
+            .any(|p| data.windows(p.len()).any(|w| w == p.as_slice()))
+    }
+
     /// 새 바이트를 넣고, 지금 확정해서 내보낼 수 있는 부분을 돌려준다.
     pub fn push(&mut self, data: &[u8]) -> Bytes {
         self.pending.extend_from_slice(data);
@@ -189,6 +196,15 @@ mod tests {
         let body = "sk-proj-sk-proj-ABCDEFGHIJKLMNOPQRSTUV!";
         let s = run_str(key, &[body]);
         assert_eq!(s, "sk-proj-[apiward:redacted]!");
+    }
+
+    #[test]
+    fn contains_secret_checks_key_and_prefix() {
+        let r = Redactor::new("sk-proj-ABCDEFGHIJKLMNOPQRSTUV");
+        assert!(r.contains_secret(b"Bearer sk-proj-ABCDEFGHIJKLMNOPQRSTUV"));
+        assert!(r.contains_secret(b"x sk-proj-ABCDEFGH y"));
+        assert!(!r.contains_secret(b"sk-proj-ABCDEFG"));
+        assert!(!Redactor::new("").contains_secret(b"anything"));
     }
 
     #[test]

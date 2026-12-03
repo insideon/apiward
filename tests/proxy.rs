@@ -16,7 +16,30 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const KEY: &str = "sk-real";
 
+/// `get` 호출 횟수를 세는 저장소.
+struct CountingStore {
+    inner: MemoryStore,
+    gets: Arc<AtomicUsize>,
+}
+
+impl SecretStore for CountingStore {
+    fn get(
+        &self,
+        name: &KeyName,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward::secret_store::StoreError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(name)
+    }
+    fn set(&self, name: &KeyName, value: &str) -> Result<(), apiward::secret_store::StoreError> {
+        self.inner.set(name, value)
+    }
+    fn delete(&self, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
+        self.inner.delete(name)
+    }
+}
+
 struct Harness {
+    secret_gets: Arc<AtomicUsize>,
     base: String,
     openai_token: String,
     anthropic_token: String,
@@ -54,7 +77,11 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
     let gone = KeyName::parse("openai/gone").unwrap();
     let gone_token = tokens.issue(&gone, Path::new("/p")).unwrap().token;
 
-    let secrets = MemoryStore::default();
+    let secret_gets = Arc::new(AtomicUsize::new(0));
+    let secrets = CountingStore {
+        inner: MemoryStore::default(),
+        gets: secret_gets.clone(),
+    };
     secrets.set(&openai, KEY).unwrap();
     secrets.set(&anthropic, "sk-ant-real").unwrap();
 
@@ -81,6 +108,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         axum::serve(listener, proxy::router(state)).await.unwrap();
     });
     Harness {
+        secret_gets,
         base: format!("http://{addr}"),
         openai_token,
         anthropic_token,
@@ -359,8 +387,97 @@ async fn rejects_bad_path_without_forwarding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        error_of(resp).await,
+        (
+            400,
+            r#"{"error":"apiward: 허용되지 않는 경로입니다"}"#.to_string()
+        )
+    );
     assert!(up.received_requests().await.unwrap().is_empty());
+    // 경로 검사는 키를 꺼내기 전에 한다.
+    assert_eq!(h.secret_gets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn compressed_upstream_response_is_refused() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(b"\x1f\x8b fake gzip sk-real bytes".to_vec()),
+        )
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("content-encoding").is_none());
+    let (status, body) = error_of(resp).await;
+    assert_eq!(status, 502);
+    assert_eq!(
+        body,
+        r#"{"error":"apiward: 압축된 응답은 지원하지 않습니다"}"#
+    );
+    let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(rec["status"], 502);
+}
+
+#[tokio::test]
+async fn identity_content_encoding_is_allowed() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "identity")
+                .set_body_string("plain sk-real"),
+        )
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "plain [apiward:redacted]");
+}
+
+#[tokio::test]
+async fn redacts_key_in_response_headers() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-echo", "got Bearer sk-real here")
+                .insert_header("x-other", "fine"),
+        )
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-echo"], "[apiward:redacted]");
+    assert_eq!(resp.headers()["x-other"], "fine");
+    for (_, v) in resp.headers() {
+        assert!(!String::from_utf8_lossy(v.as_bytes()).contains(KEY));
+    }
 }
 
 #[tokio::test]
