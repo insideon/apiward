@@ -40,3 +40,19 @@
 - 테스트 보강: services 경로 경우들, check 시간 초과, slack 키 되돌림, Check가 사용자가 넣은 만료일을 유지하는지, CLI↔데몬 연결 테스트, 응답의 hop-by-hop 헤더 제거, 스트리밍 요청 본문
 - 의미가 약한 테스트: `meta_file_never_contains_secret`, `error_display_has_no_value`
 - JSON 이스케이프된 키는 가리지 못함 (README에 한계로 적혀 있음)
+
+## 계획 2 리뷰에서 미룬 항목
+
+### 계획 3 (키 관리)
+- 보관 파일 저장 실패가 `Corrupt` 메시지로 나옴, 덮어쓰기/삭제 롤백 테스트 없음
+- `ConfigError::Io`에 `#[source]` 없음, 포트 0/알 수 없는 필드 테스트가 종류만 확인
+- 실패한 요청도 `users/<uid>` 폴더를 만듦, `meta()` 첫 열기가 비동기 실행기에서 블로킹, `link`가 `meta`를 두 번 호출
+- `send_with_timeout`의 `None` = 확인 생략 패턴 (내부 전용, `u32`로 바꾸기), EPIPE 테스트가 비결정적, `aw daemon run` uid 검사 테스트 없음 (순수 함수로 분리)
+- 업그레이드 때 소켓 대기가 이전 데몬에 연결될 수 있음, 계정이 반쯤 만들어졌거나 그룹이 없을 때 에러가 불분명, ENOTDIR 메시지
+- 프록시 앞단에서 거절한 요청(새 403 포함)이 호출 기록에 남지 않음 (기존 항목과 같음)
+
+### 계획 4 (보안 강화)
+- 보관 파일: 헤더(`AWV1`)를 AEAD 추가 데이터로 묶기, `vault.key` 생성 중 중단되면 빈 파일이 남아 시작 실패 반복 (임시 파일 + link), 직렬화 버퍼 미리 잡아 zeroize, 기존 키 파일 권한/소유자 확인, 폴더 fsync
+- `config.toml`을 `root:_apiward 0640`으로 (지금은 `_apiward 0600`)
+- `BINARY_PATH`에 미리 있던 하드 링크 (`nlink == 1` 확인 또는 복사 전 삭제), `/Library/Application Support` 루트 전용 확인
+- 설치 전 `target/release/aw` 바꿔치기, 키 입력 중 셸 설정/클립보드 가로채기 (README 한계에 적음, 사람 확인과 서명에서 다시 보기)
