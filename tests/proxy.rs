@@ -133,6 +133,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
             })
         }),
         http: proxy::http_client(),
+        allowed_uids: vec![apiward::platform::current_uid()].into(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -744,6 +745,7 @@ async fn owners_are_isolated() {
         log: Arc::new(CallLog::open(&dir).unwrap()),
         services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
         http: proxy::http_client(),
+        allowed_uids: vec![owner, owner + 1].into(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -772,5 +774,67 @@ async fn owners_are_isolated() {
     // The call record carries the token's owner.
     let text = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap();
     assert!(text.contains(&format!("\"owner\":{owner}")), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tokens_of_owners_no_longer_allowed_are_refused() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+
+    let dir = tmp_dir();
+    let name = KeyName::parse("openai/prod").unwrap();
+    let me = apiward::platform::current_uid();
+    // `removed` held a token, then was taken out of allowed_uids.
+    let removed = me.wrapping_add(1000);
+    let gets = Arc::new(AtomicUsize::new(0));
+    let secrets = CountingStore {
+        inner: MemoryStore::default(),
+        gets: gets.clone(),
+    };
+    secrets.set(removed, &name, "sk-removed-user").unwrap();
+    secrets.set(me, &name, KEY).unwrap();
+    let mut tokens = TokenStore::open(&dir).unwrap();
+    let stale = tokens.issue(removed, &name, Path::new("/p")).unwrap().token;
+    let mine = tokens.issue(me, &name, Path::new("/p")).unwrap().token;
+
+    let upstream = Url::parse(&up.uri()).unwrap();
+    let state = ProxyState {
+        secrets: Arc::new(secrets),
+        tokens: Arc::new(RwLock::new(tokens)),
+        limiter: Arc::new(default_limiter()),
+        log: Arc::new(CallLog::open(&dir).unwrap()),
+        services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
+        http: proxy::http_client(),
+        allowed_uids: vec![me].into(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, proxy::router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let get = |token: String| {
+        client
+            .get(format!("http://{addr}/openai/v1/models"))
+            .bearer_auth(token)
+            .send()
+    };
+
+    let (status, body) = error_of(get(stale).await.unwrap()).await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        body,
+        r#"{"error":"apiward: this user is not allowed to use apiward"}"#
+    );
+    // Refused before the key was read or anything was sent upstream.
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
+    assert!(up.received_requests().await.unwrap().is_empty());
+
+    // An allowed owner's token still works.
+    assert_eq!(get(mine).await.unwrap().status(), 200);
     let _ = std::fs::remove_dir_all(&dir);
 }

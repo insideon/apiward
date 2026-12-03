@@ -63,6 +63,7 @@ async fn ambient_proxy_env_is_ignored() {
         log: Arc::new(CallLog::open(&dir).unwrap()),
         services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
         http: proxy::http_client(),
+        allowed_uids: vec![apiward::platform::current_uid()].into(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

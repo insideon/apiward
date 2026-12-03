@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::calllog::{CallLog, LogFilter};
 use crate::check::{CheckOutcome, check_key};
-use crate::config::{ConfigError, DaemonConfig};
+use crate::config::{ConfigError, DaemonConfig, NOT_ALLOWED};
 use crate::ipc::{MAX_LINE, Request, Response, TokenBindingView};
 use crate::meta_store::{MetaStore, StoreError};
 use crate::model::{CheckRecord, CheckStatus, HistoryKind, KeyMeta, KeyName, Usage, hint_of};
@@ -36,8 +36,6 @@ const PER_MINUTE: u32 = 120;
 const PER_DAY: u32 = 5000;
 /// Time allowed to receive one request line
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Sent to a peer whose uid is not in `allowed_uids`.
-const NOT_ALLOWED: &str = "this user is not allowed to use apiward";
 /// Time to wait for in-flight work on shutdown
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -234,6 +232,7 @@ impl Daemon {
             log: log.clone(),
             services: self.services.clone(),
             http: http.clone(),
+            allowed_uids: self.config.allowed_uids.clone().into(),
         };
         let ctx = Arc::new(Ctx {
             paths,
@@ -267,13 +266,34 @@ impl Daemon {
         })
     }
 
-    /// Runs the proxy and the management socket together and stops on Ctrl-C.
+    /// Runs the proxy and the management socket together and stops on SIGTERM
+    /// (what launchd sends) or SIGINT (Ctrl-C).
     pub async fn run(self) -> Result<(), DaemonError> {
-        let handle = self.spawn().await?;
-        let waited = tokio::signal::ctrl_c().await;
-        handle.shutdown().await;
-        waited.map_err(DaemonError::Signal)
+        let stop = shutdown_signal().map_err(DaemonError::Signal)?;
+        self.run_until(stop).await
     }
+
+    /// Runs until `stop` resolves, then shuts down cleanly (the socket file is removed).
+    pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<(), DaemonError> {
+        let handle = self.spawn().await?;
+        stop.await;
+        handle.shutdown().await;
+        Ok(())
+    }
+}
+
+/// Resolves on the first SIGTERM or SIGINT. The handlers are installed when this
+/// is called, so a signal sent after it returns is never lost.
+pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    })
 }
 
 /// Removes a stale socket file and creates a fresh one with mode 0666.
@@ -678,4 +698,181 @@ async fn unlink(ctx: &Ctx, owner: u32, name: &str, project: PathBuf) -> Outcome 
         }
     }
     Ok(Response::Unlinked(removed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calllog::CallRecord;
+    use crate::secret_store::MemoryStore;
+
+    const PORT: u16 = 7777;
+
+    fn ctx(root: &Path, allowed: Vec<u32>) -> Ctx {
+        let paths = DaemonPaths {
+            data_dir: root.join("data"),
+            run_dir: root.join("run"),
+        };
+        paths::ensure_dir(&paths.data_dir).unwrap();
+        let tokens = TokenStore::open(&paths.data_dir).unwrap();
+        let log = CallLog::open(&paths.data_dir).unwrap();
+        Ctx {
+            paths,
+            config: DaemonConfig {
+                allowed_uids: allowed,
+                port: PORT,
+            },
+            port: PORT,
+            secrets: Arc::new(MemoryStore::default()),
+            metas: Mutex::new(HashMap::new()),
+            tokens: Arc::new(RwLock::new(tokens)),
+            log: Arc::new(log),
+            services: Arc::new(builtin),
+            http: proxy::http_client(),
+            ops: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn add_req(name: &str, secret: &str) -> Request {
+        Request::Add {
+            name: name.into(),
+            secret: Zeroizing::new(secret.into()),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            expires_at: None,
+            memo: String::new(),
+            skip_check: true,
+        }
+    }
+
+    fn call(owner: u32, key: &str, project: &str) -> CallRecord {
+        CallRecord {
+            at: Utc::now(),
+            owner,
+            token: "aw_ph_xxxx".into(),
+            key: key.into(),
+            project: project.into(),
+            method: "GET".into(),
+            path: "/v1/models".into(),
+            status: 200,
+            elapsed_ms: 1,
+        }
+    }
+
+    fn err_of(r: Response) -> String {
+        match r {
+            Response::Error { message } => message,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// `handle` scopes every request to the owner it is given: a foreign uid
+    /// sees only its own data, never the daemon process uid's, and vice versa.
+    #[tokio::test]
+    async fn handle_scopes_every_request_to_the_given_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let me = crate::platform::current_uid();
+        let foreign = me.wrapping_add(1000);
+        let ctx = ctx(root.path(), vec![me, foreign]);
+        let users = [
+            (me, "openai/mine", "/p/mine"),
+            (foreign, "openai/theirs", "/p/theirs"),
+        ];
+
+        for (uid, name, project) in users {
+            assert_eq!(
+                handle(&ctx, uid, add_req(name, &format!("sk-{uid}-secret"))).await,
+                Response::Ok
+            );
+            let linked = handle(
+                &ctx,
+                uid,
+                Request::Link {
+                    name: name.into(),
+                    project: project.into(),
+                },
+            )
+            .await;
+            assert!(matches!(linked, Response::Linked { .. }), "{linked:?}");
+            ctx.log.append(&call(uid, name, project)).unwrap();
+        }
+
+        for (i, (uid, name, project)) in users.into_iter().enumerate() {
+            let (_, other_name, other_project) = users[1 - i];
+
+            // List: only the owner's key.
+            match handle(&ctx, uid, Request::List).await {
+                Response::Keys(keys) => {
+                    let names: Vec<String> = keys.iter().map(|k| k.name.to_string()).collect();
+                    assert_eq!(names, vec![name.to_string()], "uid {uid}");
+                }
+                other => panic!("{other:?}"),
+            }
+
+            // Show: own key with its own token; the other owner's key is unknown.
+            match handle(&ctx, uid, Request::Show { name: name.into() }).await {
+                Response::Key { meta, tokens } => {
+                    assert_eq!(meta.name.to_string(), name);
+                    let projects: Vec<PathBuf> = tokens.into_iter().map(|t| t.project).collect();
+                    assert_eq!(projects, vec![PathBuf::from(project)]);
+                }
+                other => panic!("{other:?}"),
+            }
+            let shown = handle(
+                &ctx,
+                uid,
+                Request::Show {
+                    name: other_name.into(),
+                },
+            )
+            .await;
+            assert_eq!(err_of(shown), format!("key not registered: {other_name}"));
+
+            // Log: only the owner's calls, even when filtering for the other's key or project.
+            let log = |key: Option<&str>, project: Option<&str>| Request::Log {
+                key: key.map(Into::into),
+                project: project.map(Into::into),
+                limit: 50,
+            };
+            match handle(&ctx, uid, log(None, None)).await {
+                Response::Calls(calls) => {
+                    assert_eq!(calls.len(), 1, "uid {uid}");
+                    assert_eq!(calls[0].owner, uid);
+                    assert_eq!(calls[0].key, name);
+                }
+                other => panic!("{other:?}"),
+            }
+            for req in [log(Some(other_name), None), log(None, Some(other_project))] {
+                assert_eq!(
+                    handle(&ctx, uid, req).await,
+                    Response::Calls(vec![]),
+                    "uid {uid}"
+                );
+            }
+
+            // Link: the other owner's key cannot be linked.
+            let linked = handle(
+                &ctx,
+                uid,
+                Request::Link {
+                    name: other_name.into(),
+                    project: "/p/stolen".into(),
+                },
+            )
+            .await;
+            assert_eq!(err_of(linked), format!("key not registered: {other_name}"));
+        }
+
+        // Each value is stored under its own owner only.
+        let mine = KeyName::parse("openai/mine").unwrap();
+        let theirs = KeyName::parse("openai/theirs").unwrap();
+        assert!(ctx.secrets.get(foreign, &mine).unwrap().is_none());
+        assert!(ctx.secrets.get(me, &theirs).unwrap().is_none());
+        assert_eq!(
+            ctx.secrets.get(foreign, &theirs).unwrap().unwrap().as_str(),
+            format!("sk-{foreign}-secret")
+        );
+        let tokens = ctx.tokens.read().unwrap();
+        assert!(tokens.for_key(foreign, &mine).is_empty());
+        assert!(tokens.for_key(me, &theirs).is_empty());
+    }
 }

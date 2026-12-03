@@ -1,6 +1,6 @@
 //! Local proxy: swaps a placeholder token for the real key and sends the request only to the service's pinned host.
 //!
-//! Order: service lookup -> token lookup -> service match -> rate limit -> path check -> key fetch -> forward.
+//! Order: service lookup -> token lookup -> owner allowed -> service match -> rate limit -> path check -> key fetch -> forward.
 //! Error bodies produced by the proxy never contain a key value or upstream error text.
 
 use std::sync::{Arc, RwLock};
@@ -18,6 +18,7 @@ use http::StatusCode;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 
 use crate::calllog::{CallLog, CallRecord};
+use crate::config::NOT_ALLOWED;
 use crate::ratelimit::RateLimiter;
 use crate::redact::Redactor;
 use crate::secret_store::SecretStore;
@@ -34,6 +35,8 @@ pub struct ProxyState {
     pub log: Arc<CallLog>,
     pub services: ServiceLookup,
     pub http: reqwest::Client,
+    /// `allowed_uids` from config.toml: tokens of any other owner are refused.
+    pub allowed_uids: Arc<[u32]>,
 }
 
 /// HTTP client for the proxy.
@@ -149,6 +152,11 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     let Some(binding) = binding else {
         return error(StatusCode::UNAUTHORIZED, "unregistered token");
     };
+
+    // 2b. Owner still allowed: removing a uid from allowed_uids also stops its tokens.
+    if !st.allowed_uids.contains(&binding.owner) {
+        return error(StatusCode::FORBIDDEN, NOT_ALLOWED);
+    }
 
     // 3. Service match
     if binding.key.service != svc.id {

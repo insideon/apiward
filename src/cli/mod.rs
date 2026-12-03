@@ -85,7 +85,8 @@ pub enum Command {
         #[arg(long)]
         purge: bool,
     },
-    /// Manage the daemon
+    /// Manage the daemon (internal: launchd runs `aw daemon run`)
+    #[command(hide = true)]
     Daemon {
         #[command(subcommand)]
         action: DaemonCmd,

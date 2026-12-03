@@ -120,6 +120,7 @@ mod tests {
     }
 
     // Env-var tests share one #[test] so they never race each other.
+    #[cfg(debug_assertions)]
     #[test]
     fn client_socket_uses_override_in_debug() {
         // SAFETY: only this test touches APIWARD_TEST_SOCKET in this process.
@@ -130,6 +131,15 @@ mod tests {
         assert_eq!(client_socket(), PathBuf::from("/tmp/x.sock"));
         unsafe { std::env::set_var("APIWARD_TEST_SOCKET", "") };
         assert_eq!(client_socket_override(), None);
+        unsafe { std::env::remove_var("APIWARD_TEST_SOCKET") };
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn client_socket_ignores_override_in_release() {
+        // SAFETY: only this test touches APIWARD_TEST_SOCKET in this process.
+        unsafe { std::env::set_var("APIWARD_TEST_SOCKET", "/tmp/x.sock") };
+        assert_eq!(client_socket(), crate::platform::system_paths().socket());
         unsafe { std::env::remove_var("APIWARD_TEST_SOCKET") };
     }
 }

@@ -25,6 +25,9 @@ pub enum ConfigError {
     NoAllowedUsers,
 }
 
+/// Error for a uid not in `allowed_uids` (management socket and proxy).
+pub const NOT_ALLOWED: &str = "this user is not allowed to use apiward";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {

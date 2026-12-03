@@ -15,6 +15,7 @@ use crate::platform::{service_account, system_paths};
 
 const NOT_ROOT_INSTALL: &str = "aw install must be run with sudo";
 const NOT_ROOT_UNINSTALL: &str = "aw uninstall must be run with sudo";
+const NOT_RELEASE: &str = "aw install needs a release build (cargo build --release)";
 const NO_SUDO_UID: &str = "run aw install with sudo from your user account";
 
 /// The user `sudo` was invoked by: a valid, non-root uid.
@@ -30,6 +31,10 @@ fn is_root() -> bool {
 }
 
 pub fn run_install() -> CliResult {
+    // Root would copy a debug build into place; only release builds are installable.
+    if cfg!(debug_assertions) {
+        return Err(NOT_RELEASE.into());
+    }
     if !is_root() {
         return Err(NOT_ROOT_INSTALL.into());
     }
