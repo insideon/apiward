@@ -328,7 +328,6 @@ async fn handle(ctx: &Ctx, req: Request) -> Response {
             memo,
             skip_check,
         } => {
-            let secret = Zeroizing::new(secret);
             let new = NewKey {
                 issued_at,
                 expires_at,

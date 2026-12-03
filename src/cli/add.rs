@@ -57,7 +57,7 @@ pub fn run(name: &str, skip_check: bool) -> CliResult {
     let hint = hint_of(&secret);
     let result = call(&Request::Add {
         name: key.to_string(),
-        secret: secret.to_string(),
+        secret: secret.clone(),
         issued_at,
         expires_at,
         memo,

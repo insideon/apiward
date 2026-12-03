@@ -95,7 +95,7 @@ async fn start(upstream: &str) -> Harness {
 fn add(name: &str, secret: &str, skip_check: bool) -> Request {
     Request::Add {
         name: name.into(),
-        secret: secret.into(),
+        secret: zeroize::Zeroizing::new(secret.to_string()),
         issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
         expires_at: None,
         memo: "메모".into(),

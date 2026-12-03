@@ -30,7 +30,7 @@ const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 pub enum Request {
     Add {
         name: String,
-        secret: String,
+        secret: Zeroizing<String>,
         issued_at: NaiveDate,
         expires_at: Option<NaiveDate>,
         memo: String,
@@ -208,6 +208,25 @@ fn send_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_secret_is_zeroizing_roundtrips_and_is_hidden_in_debug() {
+        let req = Request::Add {
+            name: "openai/prod".into(),
+            secret: Zeroizing::new("sk-very-secret".to_string()),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            expires_at: None,
+            memo: String::new(),
+            skip_check: true,
+        };
+        assert!(!format!("{req:?}").contains("sk-very-secret"));
+        let line = serde_json::to_string(&req).unwrap();
+        let Request::Add { secret, .. } = serde_json::from_str(&line).unwrap() else {
+            panic!("not Add");
+        };
+        let _: &Zeroizing<String> = &secret;
+        assert_eq!(secret.as_str(), "sk-very-secret");
+    }
 
     #[test]
     fn check_gets_long_read_timeout() {
