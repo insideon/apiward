@@ -17,8 +17,10 @@ use crate::model::{CheckRecord, KeyMeta};
 
 /// 요청 한 줄의 최대 크기. 이보다 길면 받지 않는다.
 pub const MAX_LINE: usize = 64 * 1024;
-/// 키 확인은 키마다 최대 10초가 걸릴 수 있다.
+/// 일반 요청의 응답 대기 시간.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 키 확인은 키마다 최대 10초씩, 전체 확인은 키 개수만큼 걸릴 수 있다.
+const CHECK_READ_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 응답 한 줄의 최대 크기 (호출 기록이 길 수 있다).
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
@@ -149,10 +151,27 @@ pub enum IpcError {
     Io(#[from] io::Error),
     #[error("데몬 응답 형식이 올바르지 않습니다")]
     Protocol,
+    #[error("데몬 응답 시간이 초과되었습니다")]
+    Timeout,
 }
 
 /// 요청 하나를 보내고 응답 하나를 받는다 (블로킹).
 pub fn send(socket: &Path, req: &Request) -> Result<Response, IpcError> {
+    send_with_timeout(socket, req, read_timeout_for(req))
+}
+
+fn read_timeout_for(req: &Request) -> Duration {
+    match req {
+        Request::Check { .. } => CHECK_READ_TIMEOUT,
+        _ => READ_TIMEOUT,
+    }
+}
+
+fn send_with_timeout(
+    socket: &Path,
+    req: &Request,
+    read_timeout: Duration,
+) -> Result<Response, IpcError> {
     let stream = match UnixStream::connect(socket) {
         Ok(s) => s,
         Err(e)
@@ -165,7 +184,7 @@ pub fn send(socket: &Path, req: &Request) -> Result<Response, IpcError> {
         }
         Err(e) => return Err(IpcError::Io(e)),
     };
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
     // `Add`의 키 값이 담기므로 다 쓴 버퍼는 지운다.
@@ -176,9 +195,47 @@ pub fn send(socket: &Path, req: &Request) -> Result<Response, IpcError> {
 
     let mut reader = BufReader::new(&stream).take(MAX_RESPONSE);
     let mut resp = String::new();
-    reader.read_line(&mut resp)?;
+    reader.read_line(&mut resp).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => IpcError::Timeout,
+        _ => IpcError::Io(e),
+    })?;
     if resp.is_empty() {
         return Err(IpcError::Protocol);
     }
     serde_json::from_str(&resp).map_err(|_| IpcError::Protocol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_gets_long_read_timeout() {
+        assert_eq!(
+            read_timeout_for(&Request::Check { name: None }),
+            CHECK_READ_TIMEOUT
+        );
+        assert!(CHECK_READ_TIMEOUT >= Duration::from_secs(600));
+        assert_eq!(read_timeout_for(&Request::List), READ_TIMEOUT);
+    }
+
+    #[test]
+    fn silent_daemon_maps_to_timeout() {
+        let dir = std::env::temp_dir().join(format!("awi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        // 연결은 받지만 응답하지 않는다.
+        let t = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            drop(s);
+        });
+        let err = send_with_timeout(&p, &Request::List, Duration::from_millis(100)).unwrap_err();
+        assert!(matches!(err, IpcError::Timeout), "{err:?}");
+        assert_eq!(err.to_string(), "데몬 응답 시간이 초과되었습니다");
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

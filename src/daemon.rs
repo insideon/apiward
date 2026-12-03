@@ -154,18 +154,25 @@ impl Daemon {
         let log = Arc::new(CallLog::open(&home).map_err(DaemonError::Log)?);
         let http = proxy::http_client();
 
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port))
-            .await
-            .map_err(|source| DaemonError::Bind {
-                port: self.port,
-                source,
-            })?;
-        let proxy_addr = listener.local_addr().map_err(|source| DaemonError::Bind {
-            port: self.port,
-            source,
-        })?;
+        // 소켓을 먼저 연다: 이미 데몬이 돌고 있으면 포트 충돌보다 AlreadyRunning을 알린다.
         let socket_path = home.join("daemon.sock");
         let unix = bind_socket(&socket_path)?;
+        let tcp = async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await?;
+            let addr = listener.local_addr()?;
+            Ok::<_, io::Error>((listener, addr))
+        };
+        let (listener, proxy_addr) = match tcp.await {
+            Ok(v) => v,
+            Err(source) => {
+                drop(unix);
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(DaemonError::Bind {
+                    port: self.port,
+                    source,
+                });
+            }
+        };
 
         let state = ProxyState {
             secrets: self.secrets.clone(),
@@ -221,10 +228,19 @@ fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
         source,
     };
     if std::fs::symlink_metadata(path).is_ok() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err(DaemonError::AlreadyRunning(path.to_path_buf()));
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => return Err(DaemonError::AlreadyRunning(path.to_path_buf())),
+            // 아무도 듣지 않는 낡은 파일만 지운다.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path).map_err(err)?;
+            }
+            Err(e) => return Err(err(e)),
         }
-        std::fs::remove_file(path).map_err(err)?;
     }
     let listener = UnixListener::bind(path).map_err(err)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
@@ -545,11 +561,23 @@ async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
         .revoke(&name, &project)
         .map_err(|e| e.to_string())?;
     if removed {
-        match ctx.meta().record(
-            &name,
-            HistoryKind::TokenRevoked,
-            &project.display().to_string(),
-        ) {
+        let mut m = ctx.meta();
+        let recorded = match m.get(&name) {
+            // 사용처 = 토큰이 발급된 프로젝트. 토큰을 지웠으니 사용처도 지운다.
+            Some(mut meta) => {
+                meta.usages
+                    .retain(|u| !matches!(u, Usage::Project { path } if *path == project));
+                m.upsert(meta).and_then(|()| {
+                    m.record(
+                        &name,
+                        HistoryKind::TokenRevoked,
+                        &project.display().to_string(),
+                    )
+                })
+            }
+            None => Err(StoreError::UnknownKey(name.clone())),
+        };
+        match recorded {
             // 메타데이터 없이 남아 있던 토큰이면 기록할 곳이 없다.
             Ok(()) | Err(StoreError::UnknownKey(_)) => {}
             Err(e) => return Err(e.to_string()),

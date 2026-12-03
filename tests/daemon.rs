@@ -269,6 +269,22 @@ async fn link_then_proxy_end_to_end() {
         project: project.clone(),
     };
     assert_eq!(h.call(unlink).await, Response::Unlinked(true));
+    let Response::Key { meta, tokens } = h
+        .call(Request::Show {
+            name: "openai/prod".into(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(tokens.is_empty());
+    assert!(
+        !meta.usages.contains(&Usage::Project {
+            path: project.clone()
+        }),
+        "{:?}",
+        meta.usages
+    );
     let unlink = Request::Unlink {
         name: "openai/prod".into(),
         project: project.clone(),
@@ -449,7 +465,9 @@ async fn socket_is_0600() {
 async fn stale_socket_is_replaced() {
     let dir = tmp_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("daemon.sock"), "stale").unwrap();
+    // 죽은 데몬이 남긴 소켓 파일: 파일은 있고 아무도 듣지 않는다.
+    drop(std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap());
+    assert!(dir.join("daemon.sock").exists());
     let handle = Daemon::with_services(
         dir.clone(),
         Arc::new(MemoryStore::default()),
@@ -528,10 +546,12 @@ fn send_reports_daemon_not_running() {
 async fn second_daemon_on_same_home_is_refused() {
     let up = MockServer::start().await;
     let h = start(&up.uri()).await;
+    // 같은 포트: 포트 충돌보다 먼저 AlreadyRunning으로 알려야 한다.
+    let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
     let second = Daemon::with_services(
         h.dir.clone(),
         Arc::new(MemoryStore::default()),
-        0,
+        port,
         services(&up.uri()),
     )
     .spawn()
@@ -564,4 +584,48 @@ async fn oversized_request_is_rejected() {
     let resp: Response = serde_json::from_str(&line).unwrap();
     assert_eq!(resp, Response::error("요청이 너무 깁니다"));
     h.stop().await;
+}
+
+#[tokio::test]
+async fn port_in_use_fails_without_leaving_socket() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
+    let dir = tmp_dir();
+    let r = Daemon::with_services(
+        dir.clone(),
+        Arc::new(MemoryStore::default()),
+        port,
+        services(&up.uri()),
+    )
+    .spawn()
+    .await;
+    assert!(matches!(
+        r.err(),
+        Some(apiward::daemon::DaemonError::Bind { .. })
+    ));
+    assert!(!dir.join("daemon.sock").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn unprobeable_socket_path_is_not_removed() {
+    // 소켓 자리에 폴더가 있으면 connect가 거부/없음이 아닌 오류를 내므로 지우지 않는다.
+    let dir = tmp_dir();
+    std::fs::create_dir_all(dir.join("daemon.sock")).unwrap();
+    let r = Daemon::with_services(
+        dir.clone(),
+        Arc::new(MemoryStore::default()),
+        0,
+        services("http://127.0.0.1:1"),
+    )
+    .spawn()
+    .await;
+    assert!(matches!(
+        r.err(),
+        Some(apiward::daemon::DaemonError::Socket { .. })
+    ));
+    assert!(dir.join("daemon.sock").is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
 }
