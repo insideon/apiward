@@ -3,7 +3,19 @@ use chrono::Local;
 use super::list::last_check_label;
 use super::{CliResult, call};
 use crate::ipc::{Request, Response};
-use crate::model::Usage;
+use crate::model::{HistoryKind, Usage};
+
+fn kind_label(k: &HistoryKind) -> &'static str {
+    match k {
+        HistoryKind::Added => "등록",
+        HistoryKind::Rotated => "교체",
+        HistoryKind::Checked => "확인",
+        HistoryKind::OldKeyRevoked => "이전 키 폐기",
+        HistoryKind::Edited => "수정",
+        HistoryKind::TokenIssued => "토큰 발급",
+        HistoryKind::TokenRevoked => "토큰 폐기",
+    }
+}
 
 pub fn run(name: &str) -> CliResult {
     let Response::Key { meta, tokens } = call(&Request::Show { name: name.into() })? else {
@@ -42,7 +54,23 @@ pub fn run(name: &str) -> CliResult {
     }
     println!("이력:");
     for h in &meta.history {
-        println!("  {}  {:?}  {}", local(h.at), h.kind, h.detail);
+        println!("  {}  {}  {}", local(h.at), kind_label(&h.kind), h.detail);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_kinds_have_korean_labels() {
+        assert_eq!(kind_label(&HistoryKind::Added), "등록");
+        assert_eq!(kind_label(&HistoryKind::Rotated), "교체");
+        assert_eq!(kind_label(&HistoryKind::Checked), "확인");
+        assert_eq!(kind_label(&HistoryKind::OldKeyRevoked), "이전 키 폐기");
+        assert_eq!(kind_label(&HistoryKind::Edited), "수정");
+        assert_eq!(kind_label(&HistoryKind::TokenIssued), "토큰 발급");
+        assert_eq!(kind_label(&HistoryKind::TokenRevoked), "토큰 폐기");
+    }
 }

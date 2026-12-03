@@ -19,7 +19,8 @@ fn cli_reports_daemon_not_running() {
             .args(&args)
             .assert()
             .code(1)
-            .stderr(predicates::str::contains("aw 데몬이 실행 중이 아닙니다"));
+            .stderr(predicates::str::contains("aw 데몬이 실행 중이 아닙니다"))
+            .stderr(predicates::str::contains("aw daemon run"));
     }
 }
 
