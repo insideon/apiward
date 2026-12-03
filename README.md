@@ -1,58 +1,59 @@
 # apiward (`aw`)
 
-> **보안 강화(계획 3) 전 단계 — 실제 운영 키 대신 테스트용 키로만 사용하세요.**
-> 아직 Keychain 접근 제어(ACL), Touch ID 확인, 코드 서명이 없습니다. 같은 사용자 권한으로 도는 다른 프로세스가 Keychain의 키를 직접 읽는 것을 막지 못합니다. 이 단계에서는 키 보관과 프록시 흐름만 검증하세요.
+> **Early stage: use test keys only, not production keys.**
+> Keychain access control (ACL), Touch ID confirmation and code signing are not implemented yet. Until they are, another process running as your user can read keys from the Keychain directly. For now, use apiward only to try out key storage and the proxy flow.
 
-apiward는 외부 API(OpenAI, Anthropic 등) 호출을 대신 보내 주는 macOS용 로컬 프록시입니다. 진짜 API 키는 로컬 데몬만 macOS Keychain에 보관하고, 앱(과 AI 에이전트)의 `.env`에는 아무 의미 없는 **가짜 토큰**과 프록시 주소만 둡니다. 앱이 유출되거나 `.env`가 커밋돼도 진짜 키는 나가지 않습니다.
+apiward is a local proxy for macOS that sends your external API calls (OpenAI, Anthropic and others) on your app's behalf. Only the local daemon holds the real API keys, in the macOS Keychain. Your app's `.env`, and any AI coding agent that reads it, only ever sees a meaningless **placeholder token** and the proxy's address. If the app leaks or `.env` gets committed, the real key stays put.
 
 ```
-앱 (.env: 가짜 토큰 + 프록시 주소)
+app (.env: placeholder token + proxy URL)
    │  http://127.0.0.1:7777/openai/v1/...
    ▼
-aw 데몬 ── 가짜 토큰 확인 → Keychain의 진짜 키로 교체 ──▶ api.openai.com
-   ▲                                                         │
-   └──────── 응답 (응답에 섞인 진짜 키는 가림 처리) ◀────────┘
+aw daemon ── check placeholder → swap in real key from Keychain ──▶ api.openai.com
+   ▲                                                                  │
+   └────────── response (any real key in it is redacted) ◀────────────┘
 ```
 
-## 빌드와 실행
+## Build and run
 
-Homebrew rustup을 쓰면 PATH에 먼저 추가합니다.
+If you installed Rust with Homebrew's rustup, add it to your PATH first.
 
 ```sh
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 cargo build --release
-./target/release/aw daemon run      # 터미널 하나를 열어 둔 채로 실행 (Ctrl-C로 종료)
+./target/release/aw daemon run      # keep this terminal open; Ctrl-C to stop
 ```
 
-- 프록시 기본 포트는 7777이며 `APIWARD_PORT`로 바꿀 수 있습니다 (`aw` 명령과 데몬 모두 같은 값을 써야 합니다).
-- 설정과 호출 기록은 `APIWARD_HOME`(없으면 `~/.config/apiward`)에 저장됩니다.
-- 다른 `aw` 명령은 데몬이 떠 있어야 동작합니다.
+- The proxy listens on `127.0.0.1:7777` by default. Change the port with `APIWARD_PORT` or `aw daemon run --port`. The `aw` commands and the daemon must use the same port.
+- Settings and the call log are stored in `APIWARD_HOME` (default `~/.config/apiward`).
+- Every other `aw` command needs the daemon to be running.
 
-## 사용법
+## Usage
 
-키 이름은 `서비스/이름` 형식입니다 (예: `openai/prod`).
+Key names use the form `service/label`, for example `openai/prod`.
 
-| 명령 | 설명 |
+| Command | What it does |
 | --- | --- |
-| `aw add <NAME> [--skip-check]` | 키를 등록합니다. 키는 프롬프트로 입력하며, 등록 전에 유효한지 확인합니다 (`--skip-check`로 건너뜀). |
-| `aw list` | 등록된 키 목록 |
-| `aw show <NAME>` | 키 하나의 자세한 정보 (진짜 키는 표시하지 않음) |
-| `aw check [NAME] [--all]` | 키가 아직 유효한지 서비스에 확인합니다. 이름이 없거나 `--all`이면 모든 키. |
-| `aw link <NAME> [--env-file .env] [--host H] [--yes]` | 현재 폴더의 `.env`에 가짜 토큰과 base URL 두 줄을 씁니다. |
-| `aw unlink <NAME> [--env-file .env]` | 연결을 끊고 `.env`에서 그 두 줄을 지웁니다. |
-| `aw log [--key K] [--project P] [-n 50]` | 최근 호출 기록 |
+| `aw add <NAME> [--skip-check]` | Registers a key. You paste the key at a hidden prompt, then enter the issue date, an optional expiry date and a memo. The key is checked against the service before it is stored (skip with `--skip-check`). The clipboard is cleared if it still holds the key. |
+| `aw list` | Lists registered keys: age, days until expiry, last check result. |
+| `aw show <NAME>` | Shows one key's details and history. The real key is never shown. |
+| `aw check [NAME] [--all]` | Asks the service whether the key still works. With no name, or with `--all`, checks every key. Exits with code 1 if any key fails. |
+| `aw link <NAME> [--env-file .env] [--host H] [--yes]` | Issues a placeholder token for the current folder and writes two lines to `.env`: the token and the base URL. |
+| `aw unlink <NAME> [--env-file .env]` | Revokes the folder's placeholder token and removes those two lines from `.env`. |
+| `aw log [--key K] [--project P] [-n 50]` | Shows recent proxied calls. |
 
 ### link
 
-`aw link openai/prod`는 쓸 두 줄을 먼저 보여 주고 `[y/N]`로 확인합니다. 대화형 터미널이 아니면 `--yes`가 필요합니다.
+`aw link openai/prod` shows the two lines it will write and asks `[y/N]`. Outside an interactive terminal you must pass `--yes`.
 
-- 호스트 기본값: 현재 폴더에 `.lerd.yaml`이 있으면(컨테이너 안에서 도는 Lerd 앱) `host.containers.internal`, 없으면 `127.0.0.1`.
-- `--host`로 직접 지정할 수 있습니다.
-- base URL은 `http://<host>:<port>/<서비스>` 뒤에 서비스별 접미사를 붙인 형태입니다.
+- Default host: `host.containers.internal` if the current folder has a `.lerd.yaml` (a Lerd app running in a container), otherwise `127.0.0.1`.
+- Use `--host` to set it yourself.
+- The base URL is `http://<host>:<port>/<service>` plus the service's suffix (see below).
+- An existing `.env` keeps its file permissions, and a symlinked `.env` stays a symlink.
 
-## 내장 서비스
+## Built-in services
 
-| id | 키 환경변수 | base URL 환경변수 | 쓰는 값 (`127.0.0.1:7777` 기준) |
+| id | Key variable | Base URL variable | Value written (for `127.0.0.1:7777`) |
 | --- | --- | --- | --- |
 | `openai` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `http://127.0.0.1:7777/openai/v1` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7777/anthropic` |
@@ -60,18 +61,20 @@ cargo build --release
 | `stripe` | `STRIPE_SECRET_KEY` | `STRIPE_API_BASE` | `http://127.0.0.1:7777/stripe` |
 | `slack` | `SLACK_BOT_TOKEN` | `SLACK_API_URL` | `http://127.0.0.1:7777/slack/api` |
 
-## 남는 한계
+Each key is only ever sent to its own service's HTTPS host. Nothing in a request (path, `Host` header, redirects, proxy environment variables) can send it anywhere else.
 
-- 가짜 토큰을 가진 프로세스(에이전트 포함)는 프록시를 통해 API를 **호출할 수 있습니다.** 키를 훔칠 수는 없지만 비용은 쓸 수 있습니다. 호출 기록(`aw log`)과 한도로 보완합니다.
-- 외부 API 키가 아닌 비밀값(`APP_KEY`, DB 비밀번호 등)은 다루지 않습니다.
-- 서비스 쪽 유출, Mac 자체가 장악된 경우(관리자 권한 탈취 등)는 막지 못합니다.
-- 사람이 macOS의 Keychain 접근 요청 창이나 Touch ID 창을 확인하지 않고 승인하면 막지 못합니다.
-- base URL을 바꿀 수 없는 SDK와 HTTP가 아닌 프로토콜은 지원하지 않습니다.
-- 압축된 업스트림 응답은 지원하지 않습니다. 업스트림에는 `accept-encoding: identity`를 보내며, 그래도 압축 응답이 오면 502로 거부합니다.
-- 응답에서 진짜 키를 가리는 처리는 바이트가 정확히 일치할 때만 동작합니다. 키를 변형해서(인코딩, 쪼개기 등) 되돌려 주는 응답은 가리지 못합니다.
-- 위 "보안 강화 전" 한계(Keychain ACL, Touch ID, 서명 없음)도 그대로 남아 있습니다.
+## Known limits
 
-## 아직 구현되지 않은 것
+- Any process that has a placeholder token, AI agents included, **can make API calls** through the proxy. It can't steal the key, but it can spend your quota. Use the call log (`aw log`) and the per-token rate limits (fixed at 120 per minute and 5,000 per day for now) to keep an eye on it.
+- apiward only handles keys for external APIs. Secrets your app uses itself, such as `APP_KEY` or database passwords, are out of scope.
+- It can't protect against a leak on the service's side, or against a compromised Mac (for example, an attacker with admin rights).
+- It can't protect you if you approve a macOS Keychain or Touch ID prompt without reading it.
+- SDKs that can't change their base URL, and non-HTTP protocols, aren't supported.
+- Compressed upstream responses aren't supported. The proxy asks upstream for `accept-encoding: identity` and refuses a compressed response with a 502.
+- Redaction matches the key's exact bytes: the full key, and the first 16 characters of keys 20 characters or longer, even across stream chunks. A response that returns the key encoded differently (for example JSON-escaped) won't be redacted.
+- The early-stage limits above (no Keychain ACL, no Touch ID, no code signing) still apply.
 
-- 계획 2: `rotate`, `edit`, `rm`, `import`, `usage add`, `service add`, `lock`/`unlock`, `daemon install`(launchd 자동 실행)
-- 계획 3: Touch ID 확인, Keychain 접근 제어(ACL), 코드 서명
+## Not implemented yet
+
+- Plan 2: `rotate`, `edit`, `rm`, `import`, `usage add`, `service add` (custom services)
+- Plan 3: Touch ID confirmation, Keychain access control (ACL), code signing, `lock`/`unlock`, `daemon install` (run at login with launchd)
