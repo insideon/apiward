@@ -9,7 +9,7 @@ use crate::services::{self, ServiceDef};
 
 pub const CONTAINER_HOST: &str = "host.containers.internal";
 
-/// `--host`가 없으면 `.lerd.yaml`이 있는 폴더(컨테이너 안에서 도는 앱)는 컨테이너용 호스트, 아니면 루프백.
+/// Without `--host`: a folder with `.lerd.yaml` (an app running in a container) gets the container host, otherwise loopback.
 pub fn host_for(dir: &Path, explicit: Option<&str>) -> String {
     match explicit {
         Some(h) => h.to_string(),
@@ -23,17 +23,17 @@ pub fn base_url(svc: &ServiceDef, host: &str, port: u16) -> String {
 }
 
 fn service_of(name: &str) -> CliResult<(KeyName, ServiceDef)> {
-    let key = KeyName::parse(name)
-        .map_err(|_| format!("키 이름 형식이 올바르지 않습니다: {name} (예: openai/prod)"))?;
+    let key =
+        KeyName::parse(name).map_err(|_| format!("invalid key name: {name} (e.g. openai/prod)"))?;
     let svc = services::builtin(&key.service)
-        .ok_or_else(|| format!("알 수 없는 서비스: {}", key.service))?;
+        .ok_or_else(|| format!("unknown service: {}", key.service))?;
     Ok((key, svc))
 }
 
 fn project_dir() -> CliResult<PathBuf> {
     std::env::current_dir()
         .and_then(|d| d.canonicalize())
-        .map_err(|e| format!("현재 폴더를 확인할 수 없습니다: {e}"))
+        .map_err(|e| format!("cannot determine current directory: {e}"))
 }
 
 pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) -> CliResult {
@@ -43,18 +43,19 @@ pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) ->
     let host = host_for(&project, host.as_deref());
     let base = base_url(&svc, &host, port);
 
-    println!("{} 에 다음 두 줄을 씁니다:", env_file.display());
-    println!("  {}=<가짜 토큰>", svc.key_env);
+    println!("Writing these two lines to {}:", env_file.display());
+    println!("  {}=<placeholder token>", svc.key_env);
     println!("  {}={base}", svc.base_env);
     if !yes {
         if !std::io::stdin().is_terminal() {
             return Err(
-                "대화형 터미널이 아니어서 확인할 수 없습니다. --yes를 붙여 다시 실행하세요".into(),
+                "not an interactive terminal, so cannot ask for confirmation. Re-run with --yes"
+                    .into(),
             );
         }
-        let ans = prompt_line("계속할까요? [y/N] ")?;
+        let ans = prompt_line("Continue? [y/N] ")?;
         if !matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Err("취소했습니다".into());
+            return Err("cancelled".into());
         }
     }
 
@@ -63,12 +64,12 @@ pub fn run_link(name: &str, env_file: &Path, host: Option<String>, yes: bool) ->
         project: project.clone(),
     })?
     else {
-        return Err("데몬 응답 형식이 올바르지 않습니다".into());
+        return Err("invalid daemon response".into());
     };
     dotenv::upsert(env_file, &[(svc.key_env, &token), (svc.base_env, &base)])
-        .map_err(|e| format!("{} 파일을 쓸 수 없습니다: {e}", env_file.display()))?;
-    let verb = if created { "연결" } else { "다시 연결" };
-    println!("✓ {key} {verb} 완료 ({})", project.display());
+        .map_err(|e| format!("cannot write {}: {e}", env_file.display()))?;
+    let verb = if created { "linked" } else { "relinked" };
+    println!("✓ {key} {verb} ({})", project.display());
     Ok(())
 }
 
@@ -80,14 +81,14 @@ pub fn run_unlink(name: &str, env_file: &Path) -> CliResult {
         project,
     })?
     else {
-        return Err("데몬 응답 형식이 올바르지 않습니다".into());
+        return Err("invalid daemon response".into());
     };
     dotenv::remove(env_file, &[svc.key_env, svc.base_env])
-        .map_err(|e| format!("{} 파일을 고칠 수 없습니다: {e}", env_file.display()))?;
+        .map_err(|e| format!("cannot edit {}: {e}", env_file.display()))?;
     if removed {
-        println!("✓ {key} 연결 해제 완료");
+        println!("✓ {key} unlinked");
     } else {
-        println!("{key}는 이 프로젝트에 연결되어 있지 않았습니다");
+        println!("{key} was not linked to this project");
     }
     Ok(())
 }

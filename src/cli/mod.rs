@@ -1,4 +1,4 @@
-//! `aw` 명령줄: 인자 해석 → 요청 만들기 → `ipc::send` → 출력.
+//! `aw` command line: parse args -> build request -> `ipc::send` -> print.
 
 pub mod add;
 pub mod check;
@@ -15,13 +15,17 @@ use clap::{Parser, Subcommand};
 use crate::ipc::{self, Request, Response};
 use crate::paths;
 
-/// 사용자에게 보여 줄 한국어 오류 메시지.
+/// Error message shown to the user.
 pub type CliResult<T = ()> = Result<T, String>;
 
 pub const DEFAULT_PORT: u16 = 7777;
 
 #[derive(Parser)]
-#[command(name = "aw", version, about = "API 키를 앱 밖에 두는 로컬 프록시")]
+#[command(
+    name = "aw",
+    version,
+    about = "Local proxy that keeps API keys out of your apps"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -29,43 +33,43 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// 새 키를 등록한다 (예: openai/prod)
+    /// Register a new key (e.g. openai/prod)
     Add {
         name: String,
-        /// 등록 전 키 확인 요청을 건너뛴다
+        /// Skip the key check before registering
         #[arg(long)]
         skip_check: bool,
     },
-    /// 등록된 키 목록
+    /// List registered keys
     List,
-    /// 키 하나의 자세한 정보
+    /// Show details for one key
     Show { name: String },
-    /// 키가 아직 유효한지 확인한다
+    /// Check whether a key is still valid
     Check {
         name: Option<String>,
-        /// 모든 키를 확인한다 (이름을 주지 않아도 같다)
+        /// Check all keys (same as giving no name)
         #[arg(long, conflicts_with = "name")]
         all: bool,
     },
-    /// 현재 폴더의 .env에 가짜 토큰을 연결한다
+    /// Link a placeholder token into the .env in the current folder
     Link {
         name: String,
         #[arg(long, default_value = ".env")]
         env_file: PathBuf,
-        /// 프록시 호스트 (기본: .lerd.yaml이 있으면 host.containers.internal, 아니면 127.0.0.1)
+        /// Proxy host (default: host.containers.internal if .lerd.yaml exists, otherwise 127.0.0.1)
         #[arg(long)]
         host: Option<String>,
-        /// 확인 질문 없이 진행한다
+        /// Proceed without asking for confirmation
         #[arg(long)]
         yes: bool,
     },
-    /// 연결을 끊고 .env에서 두 줄을 지운다
+    /// Unlink and remove the two lines from .env
     Unlink {
         name: String,
         #[arg(long, default_value = ".env")]
         env_file: PathBuf,
     },
-    /// 최근 호출 기록
+    /// Recent call history
     Log {
         #[arg(long)]
         key: Option<String>,
@@ -74,7 +78,7 @@ pub enum Command {
         #[arg(short = 'n', default_value_t = 50)]
         n: usize,
     },
-    /// 데몬 관리
+    /// Manage the daemon
     Daemon {
         #[command(subcommand)]
         action: DaemonCmd,
@@ -83,25 +87,25 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum DaemonCmd {
-    /// 프록시와 관리 소켓을 실행한다 (Ctrl-C로 종료)
+    /// Run the proxy and management socket (stop with Ctrl-C)
     Run {
         #[arg(long, env = "APIWARD_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 }
 
-/// 프록시 포트: `APIWARD_PORT` 또는 7777.
+/// Proxy port: `APIWARD_PORT` or 7777.
 pub fn port_from_env() -> CliResult<u16> {
     match std::env::var("APIWARD_PORT") {
         Ok(v) if !v.trim().is_empty() => v
             .trim()
             .parse()
-            .map_err(|_| format!("APIWARD_PORT 값이 올바르지 않습니다: {v}")),
+            .map_err(|_| format!("invalid APIWARD_PORT value: {v}")),
         _ => Ok(DEFAULT_PORT),
     }
 }
 
-/// 데몬에 요청을 보내고, 데몬이 알려 준 오류는 `Err`로 바꾼다.
+/// Sends a request to the daemon and turns errors reported by the daemon into `Err`.
 pub fn call(req: &Request) -> CliResult<Response> {
     match ipc::send(&paths::socket_path(), req) {
         Ok(Response::Error { message }) => Err(message),
@@ -110,7 +114,7 @@ pub fn call(req: &Request) -> CliResult<Response> {
     }
 }
 
-/// 질문을 찍고 표준 입력에서 한 줄을 읽는다 (끝 공백 제거).
+/// Prints the prompt and reads one line from stdin (trailing whitespace trimmed).
 pub fn prompt_line(question: &str) -> CliResult<String> {
     print!("{question}");
     io::stdout().flush().map_err(|e| e.to_string())?;
@@ -118,9 +122,9 @@ pub fn prompt_line(question: &str) -> CliResult<String> {
     let n = io::stdin()
         .lock()
         .read_line(&mut line)
-        .map_err(|e| format!("입력을 읽지 못했습니다: {e}"))?;
+        .map_err(|e| format!("could not read input: {e}"))?;
     if n == 0 {
-        return Err("입력이 끝났습니다".into());
+        return Err("input ended".into());
     }
     Ok(line.trim().to_string())
 }
@@ -147,24 +151,24 @@ pub fn run(cli: Cli) -> CliResult {
 
 fn run_daemon(port: u16) -> CliResult {
     use std::sync::Arc;
-    let home = paths::ensure_home().map_err(|e| format!("설정 폴더를 만들 수 없습니다: {e}"))?;
+    let home = paths::ensure_home().map_err(|e| format!("cannot create config directory: {e}"))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("런타임을 시작할 수 없습니다: {e}"))?;
+        .map_err(|e| format!("cannot start runtime: {e}"))?;
     let daemon = crate::daemon::Daemon::new(
         home,
         Arc::new(crate::secret_store::KeychainStore::new()),
         port,
     );
     println!(
-        "프록시 127.0.0.1:{port} · 소켓 {}",
+        "proxy 127.0.0.1:{port} · socket {}",
         paths::socket_path().display()
     );
     rt.block_on(daemon.run()).map_err(|e| e.to_string())
 }
 
-/// 바이너리 진입점. 종료 코드를 돌려준다.
+/// Binary entry point. Returns the exit code.
 pub fn main() -> i32 {
     let cli = Cli::parse();
     match run(cli) {

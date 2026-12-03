@@ -35,7 +35,7 @@ fn new_token() -> String {
     let mut bytes = [0u8; 16];
     SysRng
         .try_fill_bytes(&mut bytes)
-        .expect("OS 난수 생성기를 사용할 수 없습니다");
+        .expect("OS random number generator is unavailable");
     let mut s = String::with_capacity(6 + 32);
     s.push_str("aw_ph_");
     for b in bytes {

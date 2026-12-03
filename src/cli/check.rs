@@ -7,10 +7,10 @@ use crate::model::CheckStatus;
 
 pub fn run(name: Option<String>) -> CliResult {
     let Response::Checked(results) = call(&Request::Check { name })? else {
-        return Err("데몬 응답 형식이 올바르지 않습니다".into());
+        return Err("invalid daemon response".into());
     };
     if results.is_empty() {
-        println!("확인할 키가 없습니다");
+        println!("No keys to check");
         return Ok(());
     }
     let mut bad = false;
@@ -29,7 +29,7 @@ pub fn run(name: Option<String>) -> CliResult {
         );
     }
     if bad {
-        return Err("일부 키가 정상이 아닙니다".into());
+        return Err("some keys are not ok".into());
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const KEY: &str = "sk-real";
 
-/// `get` 호출 횟수를 세는 저장소.
+/// A store that counts `get` calls.
 struct CountingStore {
     inner: MemoryStore,
     gets: Arc<AtomicUsize>,
@@ -44,7 +44,7 @@ struct Harness {
     openai_token: String,
     anthropic_token: String,
     github_token: String,
-    /// 저장소에 값이 없는 키(`openai/gone`)에 묶인 토큰
+    /// A token bound to a key (`openai/gone`) that has no value in the store
     gone_token: String,
     dir: PathBuf,
     client: reqwest::Client,
@@ -161,7 +161,7 @@ async fn forwards_with_real_key() {
     let reqs = up.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].body, b"{\"model\":\"x\"}");
-    // 가짜 토큰은 업스트림으로 가지 않는다.
+    // The placeholder token never reaches upstream.
     for (_, v) in reqs[0].headers.iter() {
         assert!(!v.to_str().unwrap_or("").contains("aw_ph_"));
     }
@@ -200,7 +200,7 @@ async fn unknown_service_404() {
         .unwrap();
     assert_eq!(
         error_of(resp).await,
-        (404, r#"{"error":"apiward: 알 수 없는 서비스"}"#.to_string())
+        (404, r#"{"error":"apiward: unknown service"}"#.to_string())
     );
 }
 
@@ -219,10 +219,10 @@ async fn unknown_token_401() {
         error_of(resp).await,
         (
             401,
-            r#"{"error":"apiward: 등록되지 않은 토큰"}"#.to_string()
+            r#"{"error":"apiward: unregistered token"}"#.to_string()
         )
     );
-    // 토큰이 아예 없어도 401
+    // Even with no token at all: 401
     let resp = h
         .client
         .get(format!("{}/openai/v1/models", h.base))
@@ -248,7 +248,7 @@ async fn token_for_other_service_403() {
         error_of(resp).await,
         (
             403,
-            r#"{"error":"apiward: 이 토큰은 다른 서비스용입니다"}"#.to_string()
+            r#"{"error":"apiward: this token belongs to a different service"}"#.to_string()
         )
     );
     assert!(up.received_requests().await.unwrap().is_empty());
@@ -271,7 +271,10 @@ async fn rate_limit_429() {
     assert_eq!(call().await.unwrap().status(), 200);
     assert_eq!(
         error_of(call().await.unwrap()).await,
-        (429, r#"{"error":"apiward: 호출 한도 초과"}"#.to_string())
+        (
+            429,
+            r#"{"error":"apiward: rate limit exceeded"}"#.to_string()
+        )
     );
     assert_eq!(up.received_requests().await.unwrap().len(), 1);
 }
@@ -291,7 +294,7 @@ async fn missing_secret_502() {
         error_of(resp).await,
         (
             502,
-            r#"{"error":"apiward: 키가 저장소에 없습니다"}"#.to_string()
+            r#"{"error":"apiward: key not found in store"}"#.to_string()
         )
     );
     assert!(up.received_requests().await.unwrap().is_empty());
@@ -318,7 +321,7 @@ async fn forces_identity_encoding_upstream() {
     let reqs = up.received_requests().await.unwrap();
     let values: Vec<_> = reqs[0].headers.get_all("accept-encoding").iter().collect();
     assert_eq!(values, ["identity"]);
-    // 본문 없는 GET은 chunked 본문 없이 보낸다.
+    // A GET without a body is sent without a chunked body.
     assert!(reqs[0].headers.get("transfer-encoding").is_none());
     assert!(reqs[0].body.is_empty());
 }
@@ -346,7 +349,7 @@ async fn strips_hop_by_hop_and_host_headers() {
     assert!(hd.get("x-drop-me").is_none());
     assert!(hd.get("proxy-authorization").is_none());
     assert_eq!(hd["x-keep"], "1");
-    // Host는 업스트림 주소여야 한다 (프록시 주소가 아님)
+    // Host must be the upstream address (not the proxy address)
     let up_host = Url::parse(&up.uri()).unwrap();
     let expected = format!(
         "{}:{}",
@@ -394,13 +397,10 @@ async fn rejects_bad_path_without_forwarding() {
         .unwrap();
     assert_eq!(
         error_of(resp).await,
-        (
-            400,
-            r#"{"error":"apiward: 허용되지 않는 경로입니다"}"#.to_string()
-        )
+        (400, r#"{"error":"apiward: path not allowed"}"#.to_string())
     );
     assert!(up.received_requests().await.unwrap().is_empty());
-    // 경로 검사는 키를 꺼내기 전에 한다.
+    // The path check happens before the key is fetched.
     assert_eq!(h.secret_gets.load(Ordering::SeqCst), 0);
 }
 
@@ -428,7 +428,7 @@ async fn compressed_upstream_response_is_refused() {
     assert_eq!(status, 502);
     assert_eq!(
         body,
-        r#"{"error":"apiward: 압축된 응답은 지원하지 않습니다"}"#
+        r#"{"error":"apiward: compressed responses are not supported"}"#
     );
     let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
     let rec: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
@@ -487,7 +487,7 @@ async fn redacts_key_in_response_headers() {
 
 #[tokio::test]
 async fn upstream_connect_error_502_without_details() {
-    // 닫힌 포트: 연결 실패
+    // Closed port: connection failure
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = closed.local_addr().unwrap().port();
     drop(closed);
@@ -502,10 +502,10 @@ async fn upstream_connect_error_502_without_details() {
         .unwrap();
     let (status, body) = error_of(resp).await;
     assert_eq!(status, 502);
-    assert_eq!(body, r#"{"error":"apiward: 업스트림 연결 실패"}"#);
+    assert_eq!(body, r#"{"error":"apiward: upstream connection failed"}"#);
     assert!(!body.contains(KEY) && !body.contains("127.0.0.1"));
 
-    // reqwest 에러 문구에는 URL만 있고 헤더(키)는 없다는 가정을 고정한다.
+    // Pins the assumption that reqwest error text contains only the URL and no headers (key).
     let err = proxy::http_client()
         .get(format!("{up}v1/models"))
         .bearer_auth(KEY)
@@ -559,7 +559,7 @@ async fn sse_chunks_arrive_before_upstream_finishes() {
     assert_eq!(resp.headers()["content-type"], "text/event-stream");
     let first = tokio::time::timeout(Duration::from_millis(500), resp.chunk())
         .await
-        .expect("첫 chunk가 500ms 안에 와야 함")
+        .expect("first chunk must arrive within 500ms")
         .unwrap()
         .unwrap();
     assert!(t0.elapsed() < Duration::from_millis(500));

@@ -9,17 +9,17 @@ use crate::paths;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("파일을 읽거나 쓸 수 없습니다 ({path}): {source}")]
+    #[error("cannot read or write file ({path}): {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("파일 형식이 올바르지 않습니다 ({path}): {message}")]
+    #[error("invalid file format ({path}): {message}")]
     Parse { path: PathBuf, message: String },
-    #[error("저장할 수 없습니다 ({path}): {message}")]
+    #[error("cannot save ({path}): {message}")]
     Serialize { path: PathBuf, message: String },
-    #[error("등록되지 않은 키입니다: {0}")]
+    #[error("key not registered: {0}")]
     UnknownKey(KeyName),
 }
 
@@ -139,7 +139,7 @@ mod tests {
             name: KeyName::parse(name).unwrap(),
             issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
             expires_at: None,
-            memo: "메모".into(),
+            memo: "memo".into(),
             hint: "wxyz".into(),
             usages: vec![],
             history: vec![],
@@ -195,10 +195,10 @@ mod tests {
         let mut s = MetaStore::open(&d).unwrap();
         s.upsert(meta("openai/prod")).unwrap();
         let mut m = meta("openai/prod");
-        m.memo = "바뀜".into();
+        m.memo = "changed".into();
         s.upsert(m).unwrap();
         assert_eq!(s.list().len(), 1);
-        assert_eq!(s.list()[0].memo, "바뀜");
+        assert_eq!(s.list()[0].memo, "changed");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -212,12 +212,12 @@ mod tests {
             Err(StoreError::UnknownKey(_))
         ));
         s.upsert(meta("openai/prod")).unwrap();
-        s.record(&n, HistoryKind::Rotated, "교체").unwrap();
+        s.record(&n, HistoryKind::Rotated, "rotated").unwrap();
         let s2 = MetaStore::open(&d).unwrap();
         let h = &s2.get(&n).unwrap().history;
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].kind, HistoryKind::Rotated);
-        assert_eq!(h[0].detail, "교체");
+        assert_eq!(h[0].detail, "rotated");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

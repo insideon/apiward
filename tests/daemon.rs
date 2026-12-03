@@ -54,7 +54,7 @@ impl Drop for Harness {
 
 fn tmp_dir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
-    // 유닉스 소켓 경로 길이 제한(104바이트) 때문에 짧은 경로를 쓴다.
+    // Use a short path because of the Unix socket path length limit (104 bytes).
     let d = PathBuf::from(format!(
         "/tmp/awd-{}-{}",
         std::process::id(),
@@ -64,7 +64,7 @@ fn tmp_dir() -> PathBuf {
     d
 }
 
-/// openai(와 github)의 업스트림을 `upstream`으로 돌린다.
+/// Points the upstream of openai (and github) at `upstream`.
 fn services(upstream: &str) -> ServiceLookup {
     let up = Url::parse(upstream).unwrap();
     Arc::new(move |id: &str| {
@@ -98,7 +98,7 @@ fn add(name: &str, secret: &str, skip_check: bool) -> Request {
         secret: zeroize::Zeroizing::new(secret.to_string()),
         issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
         expires_at: None,
-        memo: "메모".into(),
+        memo: "memo".into(),
         skip_check,
     }
 }
@@ -135,20 +135,20 @@ async fn add_then_list_shows_meta_without_secret() {
     let k = &keys[0];
     assert_eq!(k.name, name);
     assert_eq!(k.hint, "1234");
-    assert_eq!(k.memo, "메모");
+    assert_eq!(k.memo, "memo");
     assert_eq!(k.last_check.as_ref().unwrap().status, CheckStatus::Ok);
     let kinds: Vec<HistoryKind> = k.history.iter().map(|e| e.kind).collect();
     assert_eq!(kinds, [HistoryKind::Added, HistoryKind::Checked]);
 
-    // keys.toml에도 값이 없다
+    // keys.toml does not hold the value either
     let text = std::fs::read_to_string(h.dir.join("keys.toml")).unwrap();
     assert!(!text.contains("sk-real"));
 
-    // 같은 이름 다시 등록하면 에러
+    // Registering the same name again is an error
     let Response::Error { message } = h.call(add("openai/prod", KEY, true)).await else {
         panic!()
     };
-    assert!(message.contains("이미 등록됨"), "{message}");
+    assert!(message.contains("already registered"), "{message}");
     assert!(!message.contains("sk-real"));
     h.stop().await;
 }
@@ -163,7 +163,7 @@ async fn add_rejects_failing_key() {
     let Response::Error { message } = &resp else {
         panic!("{resp:?}")
     };
-    assert!(message.contains("무효 (401)"), "{message}");
+    assert!(message.contains("invalid (401)"), "{message}");
     assert!(!message.contains("sk-real"), "{message}");
     assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
     let name = KeyName::parse("openai/prod").unwrap();
@@ -178,13 +178,13 @@ async fn add_rejects_unknown_service() {
     let Response::Error { message } = h.call(add("nosuch/x", KEY, true)).await else {
         panic!()
     };
-    assert!(message.contains("알 수 없는 서비스: nosuch"), "{message}");
-    assert!(message.contains("계획 2"), "{message}");
+    assert!(message.contains("unknown service: nosuch"), "{message}");
+    assert!(message.contains("not supported yet"), "{message}");
 
     let Response::Error { message } = h.call(add("Bad Name", KEY, true)).await else {
         panic!()
     };
-    assert!(message.contains("키 이름 형식"), "{message}");
+    assert!(message.contains("invalid key name"), "{message}");
     assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
     h.stop().await;
 }
@@ -239,7 +239,7 @@ async fn link_then_proxy_end_to_end() {
     assert_eq!(calls[0].path, "/v1/chat/completions");
     assert_eq!(calls[0].status, 200);
 
-    // Show: 토큰은 앞 10자만, 사용처와 기록이 남는다
+    // Show: only the first 10 characters of the token; usage and history are kept
     let resp = h
         .call(Request::Show {
             name: "openai/prod".into(),
@@ -263,7 +263,7 @@ async fn link_then_proxy_end_to_end() {
             .any(|e| e.kind == HistoryKind::TokenIssued)
     );
 
-    // Unlink: 토큰이 더 이상 통하지 않는다
+    // Unlink: the token no longer works
     let unlink = Request::Unlink {
         name: "openai/prod".into(),
         project: project.clone(),
@@ -358,7 +358,7 @@ async fn link_is_idempotent() {
         .count();
     assert_eq!(issued, 1);
 
-    // 없는 키는 연결할 수 없다
+    // A nonexistent key cannot be linked
     let Response::Error { message } = h
         .call(Request::Link {
             name: "openai/none".into(),
@@ -427,7 +427,7 @@ async fn check_records_result_and_fills_github_expiry() {
             .any(|e| e.kind == HistoryKind::Checked)
     );
 
-    // 하나만, 그리고 없는 이름
+    // Just one, and a name that does not exist
     let Response::Checked(one) = h
         .call(Request::Check {
             name: Some("openai/prod".into()),
@@ -458,14 +458,14 @@ async fn socket_is_0600() {
     let dir_mode = std::fs::metadata(&h.dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o700);
     h.stop().await;
-    assert!(!sock.exists(), "종료하면 소켓 파일을 지운다");
+    assert!(!sock.exists(), "the socket file is removed on shutdown");
 }
 
 #[tokio::test]
 async fn stale_socket_is_replaced() {
     let dir = tmp_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    // 죽은 데몬이 남긴 소켓 파일: 파일은 있고 아무도 듣지 않는다.
+    // Socket file left by a dead daemon: the file exists and nobody is listening.
     drop(std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap());
     assert!(dir.join("daemon.sock").exists());
     let handle = Daemon::with_services(
@@ -530,7 +530,7 @@ fn send_reports_daemon_not_running() {
         ipc::send(missing, &Request::List),
         Err(IpcError::DaemonNotRunning)
     ));
-    // 파일은 있지만 아무도 듣지 않는 소켓 → 연결 거부
+    // A socket file that exists but nobody listens on -> connection refused
     let dir = tmp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("daemon.sock");
@@ -546,7 +546,7 @@ fn send_reports_daemon_not_running() {
 async fn second_daemon_on_same_home_is_refused() {
     let up = MockServer::start().await;
     let h = start(&up.uri()).await;
-    // 같은 포트: 포트 충돌보다 먼저 AlreadyRunning으로 알려야 한다.
+    // Same port: must report AlreadyRunning before a port conflict.
     let port = h.handle.as_ref().unwrap().bound_proxy_addr().port();
     let second = Daemon::with_services(
         h.dir.clone(),
@@ -560,7 +560,7 @@ async fn second_daemon_on_same_home_is_refused() {
         second.err(),
         Some(apiward::daemon::DaemonError::AlreadyRunning(_))
     ));
-    // 첫 데몬은 계속 동작한다
+    // The first daemon keeps working
     assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
     h.stop().await;
 }
@@ -582,7 +582,7 @@ async fn oversized_request_is_rejected() {
     .await
     .unwrap();
     let resp: Response = serde_json::from_str(&line).unwrap();
-    assert_eq!(resp, Response::error("요청이 너무 깁니다"));
+    assert_eq!(resp, Response::error("request too long"));
     h.stop().await;
 }
 
@@ -611,7 +611,7 @@ async fn port_in_use_fails_without_leaving_socket() {
 
 #[tokio::test]
 async fn unprobeable_socket_path_is_not_removed() {
-    // 소켓 자리에 폴더가 있으면 connect가 거부/없음이 아닌 오류를 내므로 지우지 않는다.
+    // If a directory sits where the socket should be, connect fails with an error other than refused/not-found, so it is not removed.
     let dir = tmp_dir();
     std::fs::create_dir_all(dir.join("daemon.sock")).unwrap();
     let r = Daemon::with_services(

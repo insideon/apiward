@@ -1,7 +1,7 @@
-//! 로컬 프록시: 가짜 토큰을 진짜 키로 바꿔 서비스의 고정 호스트로만 보낸다.
+//! Local proxy: swaps a placeholder token for the real key and sends the request only to the service's pinned host.
 //!
-//! 순서: 서비스 확인 → 토큰 확인 → 서비스 일치 → 호출 한도 → 경로 검사 → 키 꺼내기 → 전달.
-//! 프록시가 만드는 에러 본문에는 키 값도, 업스트림 에러 문구도 넣지 않는다.
+//! Order: service lookup -> token lookup -> service match -> rate limit -> path check -> key fetch -> forward.
+//! Error bodies produced by the proxy never contain a key value or upstream error text.
 
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -36,18 +36,18 @@ pub struct ProxyState {
     pub http: reqwest::Client,
 }
 
-/// 프록시용 HTTP 클라이언트.
-/// 리다이렉트를 따라가지 않는다: 키가 실린 요청이 다른 호스트로 가면 안 된다.
-/// 주변 프록시 설정을 따르지 않는다.
-/// 압축 해제 기능은 켜지 않는다(업스트림에는 `accept-encoding: identity`를 보낸다).
+/// HTTP client for the proxy.
+/// Does not follow redirects: a request carrying the key must never go to another host.
+/// Ignores ambient proxy settings.
+/// Decompression is not enabled (upstream gets `accept-encoding: identity`).
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        // 주변 HTTP(S)_PROXY/ALL_PROXY 환경변수로 키가 실린 요청이 다른 곳으로 가지 않도록.
+        // So that ambient HTTP(S)_PROXY/ALL_PROXY variables cannot redirect a key-bearing request elsewhere.
         .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
-        .expect("HTTP 클라이언트 생성")
+        .expect("build HTTP client")
 }
 
 pub fn router(state: ProxyState) -> Router {
@@ -74,10 +74,10 @@ fn error(status: StatusCode, message: &str) -> Response {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
-        .expect("고정된 에러 응답")
+        .expect("fixed error response")
 }
 
-/// hop-by-hop 헤더(및 `Connection`에 나열된 헤더)와 `content-length`를 지운다.
+/// Removes hop-by-hop headers (and those listed in `Connection`) and `content-length`.
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
@@ -95,7 +95,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(header::CONTENT_LENGTH);
 }
 
-/// 원래(디코딩하지 않은) 요청 경로를 `(서비스, /나머지)`로 나눈다.
+/// Splits the original (undecoded) request path into `(service, /rest)`.
 fn split_path(path: &str) -> Option<(&str, String)> {
     let (service, rest) = path.strip_prefix('/')?.split_once('/')?;
     Some((service, format!("/{rest}")))
@@ -118,9 +118,9 @@ where
                         return Some((Ok(out), Some((s, redactor))));
                     }
                 }
-                // 업스트림 에러 문구는 내보내지 않는다. 붙잡아 둔 꼬리도 버린다.
+                // Upstream error text is not exposed. The held-back tail is dropped too.
                 Some(Err(_)) => {
-                    return Some((Err(std::io::Error::other("업스트림 본문 오류")), None));
+                    return Some((Err(std::io::Error::other("upstream body error")), None));
                 }
                 None => {
                     let out = redactor.finish();
@@ -133,47 +133,50 @@ where
 
 async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     let Some((service_id, rest)) = split_path(req.uri().path()) else {
-        return error(StatusCode::NOT_FOUND, "알 수 없는 서비스");
+        return error(StatusCode::NOT_FOUND, "unknown service");
     };
 
-    // 1. 서비스
+    // 1. Service
     let Some(svc) = (st.services)(service_id) else {
-        return error(StatusCode::NOT_FOUND, "알 수 없는 서비스");
+        return error(StatusCode::NOT_FOUND, "unknown service");
     };
 
-    // 2. 토큰 (잠금은 이 블록 안에서만 잡는다)
+    // 2. Token (the lock is held only inside this block)
     let binding = svc.extract_token(req.headers()).and_then(|t| {
         let tokens = st.tokens.read().unwrap_or_else(|e| e.into_inner());
         tokens.lookup(&t)
     });
     let Some(binding) = binding else {
-        return error(StatusCode::UNAUTHORIZED, "등록되지 않은 토큰");
+        return error(StatusCode::UNAUTHORIZED, "unregistered token");
     };
 
-    // 3. 서비스 일치
+    // 3. Service match
     if binding.key.service != svc.id {
-        return error(StatusCode::FORBIDDEN, "이 토큰은 다른 서비스용입니다");
+        return error(
+            StatusCode::FORBIDDEN,
+            "this token belongs to a different service",
+        );
     }
 
-    // 4. 호출 한도 (유효한 토큰에만)
+    // 4. Rate limit (valid tokens only)
     if !st.limiter.check(&binding.token, Utc::now()) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "호출 한도 초과");
+        return error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
 
-    // 5. 경로 검사: 키를 꺼내기 전에 한다.
+    // 5. Path check: done before fetching the key.
     let Ok(url) = svc.upstream_url(&rest, req.uri().query()) else {
-        return error(StatusCode::BAD_REQUEST, "허용되지 않는 경로입니다");
+        return error(StatusCode::BAD_REQUEST, "path not allowed");
     };
 
-    // 6. 진짜 키 (Keychain은 막힐 수 있으므로 블로킹 스레드에서)
+    // 6. Real key (on a blocking thread, since Keychain access can block)
     let secrets = st.secrets.clone();
     let name = binding.key.clone();
     let key = match tokio::task::spawn_blocking(move || secrets.get(&name)).await {
         Ok(Ok(Some(k))) => k,
-        _ => return error(StatusCode::BAD_GATEWAY, "키가 저장소에 없습니다"),
+        _ => return error(StatusCode::BAD_GATEWAY, "key not found in store"),
     };
 
-    // 7. 전달
+    // 7. Forward
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
     strip_hop_by_hop(&mut headers);
@@ -191,7 +194,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     match body.size_hint().exact() {
         Some(0) => {}
         exact => {
-            // 크기를 아는 본문은 Content-Length를 유지해 chunked로 보내지 않는다.
+            // A body with a known size keeps its Content-Length and is not sent chunked.
             if let Some(n) = exact {
                 upstream_req = upstream_req.header(header::CONTENT_LENGTH, n);
             }
@@ -210,7 +213,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         key: binding.key.to_string(),
         project: binding.project.clone(),
         method: parts.method.to_string(),
-        // 쿼리 문자열은 비밀을 담을 수 있으므로 남기지 않는다.
+        // Query strings can contain secrets, so they are not recorded.
         path: rest.clone(),
         status,
         elapsed_ms,
@@ -220,11 +223,11 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         Ok(r) => r,
         Err(_) => {
             let _ = st.log.append(&record(StatusCode::BAD_GATEWAY.as_u16()));
-            return error(StatusCode::BAD_GATEWAY, "업스트림 연결 실패");
+            return error(StatusCode::BAD_GATEWAY, "upstream connection failed");
         }
     };
 
-    // 압축된 본문은 키를 가릴 수 없으므로 전달하지 않는다.
+    // A compressed body cannot be redacted, so it is not forwarded.
     let status = upstream.status();
     let compressed = upstream
         .headers()
@@ -233,13 +236,16 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         .any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"));
     if compressed {
         let _ = st.log.append(&record(StatusCode::BAD_GATEWAY.as_u16()));
-        return error(StatusCode::BAD_GATEWAY, "압축된 응답은 지원하지 않습니다");
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "compressed responses are not supported",
+        );
     }
 
-    // 8. 호출 기록: 응답 헤더를 받은 시점에 남긴다.
+    // 8. Call history: recorded when the response headers arrive.
     let _ = st.log.append(&record(status.as_u16()));
 
-    // 9. 응답: 상태는 그대로, 헤더는 키가 든 값을 가리고, 본문은 키를 가려서 스트림으로.
+    // 9. Response: status unchanged, header values holding the key redacted, body redacted and streamed.
     let mut resp_headers = upstream.headers().clone();
     strip_hop_by_hop(&mut resp_headers);
     for v in resp_headers.values_mut() {

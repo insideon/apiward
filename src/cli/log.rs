@@ -27,7 +27,7 @@ pub fn rows(calls: &[CallRecord]) -> Vec<Vec<String>> {
 }
 
 pub fn run(key: Option<String>, project: Option<PathBuf>, n: usize) -> CliResult {
-    // 상대 경로는 현재 폴더 기준 절대 경로로 바꿔 보낸다 (없는 경로면 그대로).
+    // A relative path is sent as an absolute path based on the current directory (unchanged if it does not exist).
     let project = project.map(|p| p.canonicalize().unwrap_or(p));
     let Response::Calls(calls) = call(&Request::Log {
         key,
@@ -35,14 +35,14 @@ pub fn run(key: Option<String>, project: Option<PathBuf>, n: usize) -> CliResult
         limit: n,
     })?
     else {
-        return Err("데몬 응답 형식이 올바르지 않습니다".into());
+        return Err("invalid daemon response".into());
     };
     if calls.is_empty() {
-        println!("호출 기록이 없습니다");
+        println!("No call history");
         return Ok(());
     }
     let mut t = Table::new();
-    t.set_header(["시각", "프로젝트", "키", "메서드", "경로", "상태", "ms"]);
+    t.set_header(["Time", "Project", "Key", "Method", "Path", "Status", "ms"]);
     for r in rows(&calls) {
         t.add_row(r);
     }

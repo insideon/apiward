@@ -1,5 +1,5 @@
-//! 키 확인: 서비스의 무료 읽기 전용 엔드포인트를 호출해 키가 살아 있는지 본다.
-//! message에는 키, 응답 본문, reqwest 에러 문구(URL 포함 가능)를 넣지 않는다.
+//! Key check: calls the service's free read-only endpoint to see whether the key is still valid.
+//! The message never contains the key, the response body, or reqwest error text (which can include the URL).
 
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ fn parse_expiry(v: &str) -> Option<NaiveDate> {
 
 pub async fn check_key(http: &reqwest::Client, svc: &ServiceDef, key: &str) -> CheckOutcome {
     let Ok(url) = svc.upstream_url(svc.check.path, None) else {
-        return outcome(CheckStatus::Error, "오류: 잘못된 확인 경로".into(), None);
+        return outcome(CheckStatus::Error, "error: invalid check path".into(), None);
     };
     let mut headers = svc.check_headers();
     svc.apply_key(&mut headers, key);
@@ -47,22 +47,22 @@ pub async fn check_key(http: &reqwest::Client, svc: &ServiceDef, key: &str) -> C
     let resp = match resp {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return outcome(CheckStatus::Error, "오류: 시간 초과".into(), None);
+            return outcome(CheckStatus::Error, "error: timed out".into(), None);
         }
-        Err(_) => return outcome(CheckStatus::Error, "오류: 연결 실패".into(), None),
+        Err(_) => return outcome(CheckStatus::Error, "error: connection failed".into(), None),
     };
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return outcome(
             CheckStatus::Invalid,
-            format!("무효 ({})", status.as_u16()),
+            format!("invalid ({})", status.as_u16()),
             None,
         );
     }
     if !status.is_success() {
         return outcome(
             CheckStatus::Error,
-            format!("오류: 응답 상태 {}", status.as_u16()),
+            format!("error: upstream status {}", status.as_u16()),
             None,
         );
     }
@@ -80,15 +80,19 @@ pub async fn check_key(http: &reqwest::Client, svc: &ServiceDef, key: &str) -> C
                 .ok()
                 .and_then(|v| v.get("ok").and_then(|o| o.as_bool())),
             Err(e) if e.is_timeout() => {
-                return outcome(CheckStatus::Error, "오류: 시간 초과".into(), None);
+                return outcome(CheckStatus::Error, "error: timed out".into(), None);
             }
-            Err(_) => return outcome(CheckStatus::Error, "오류: 연결 실패".into(), None),
+            Err(_) => return outcome(CheckStatus::Error, "error: connection failed".into(), None),
         };
         return match ok {
-            Some(true) => outcome(CheckStatus::Ok, "정상".into(), None),
-            Some(false) => outcome(CheckStatus::Invalid, "무효 (인증 거부)".into(), None),
-            None => outcome(CheckStatus::Error, "오류: 응답 형식 이상".into(), None),
+            Some(true) => outcome(CheckStatus::Ok, "ok".into(), None),
+            Some(false) => outcome(CheckStatus::Invalid, "invalid (auth rejected)".into(), None),
+            None => outcome(
+                CheckStatus::Error,
+                "error: unexpected response format".into(),
+                None,
+            ),
         };
     }
-    outcome(CheckStatus::Ok, "정상".into(), expires_at)
+    outcome(CheckStatus::Ok, "ok".into(), expires_at)
 }

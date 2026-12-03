@@ -12,7 +12,7 @@ fn svc(id: &str, server: &MockServer) -> apiward::services::ServiceDef {
         .with_upstream(Url::parse(&server.uri()).unwrap())
 }
 
-/// 아무도 듣지 않는 포트(1)로 향하는 서비스.
+/// A service pointing at a port (1) nobody listens on.
 fn dead_svc() -> apiward::services::ServiceDef {
     builtin("openai")
         .unwrap()
@@ -30,7 +30,7 @@ async fn ok_on_200() {
         .await;
     let out = check_key(&http_client(), &svc("openai", &s), "sk-real").await;
     assert_eq!(out.record.status, CheckStatus::Ok);
-    assert_eq!(out.record.message, "정상");
+    assert_eq!(out.record.message, "ok");
     assert!(out.expires_at.is_none());
 }
 
@@ -44,7 +44,7 @@ async fn invalid_on_401_and_403() {
             .await;
         let out = check_key(&http_client(), &svc("openai", &s), "k").await;
         assert_eq!(out.record.status, CheckStatus::Invalid);
-        assert_eq!(out.record.message, format!("무효 ({code})"));
+        assert_eq!(out.record.message, format!("invalid ({code})"));
     }
 }
 
@@ -57,7 +57,7 @@ async fn server_error_is_error() {
         .await;
     let out = check_key(&http_client(), &svc("openai", &s), "k").await;
     assert_eq!(out.record.status, CheckStatus::Error);
-    assert_eq!(out.record.message, "오류: 응답 상태 500");
+    assert_eq!(out.record.message, "error: upstream status 500");
 }
 
 #[tokio::test]
@@ -65,7 +65,7 @@ async fn connection_failure_is_error() {
     let svc = dead_svc();
     let out = check_key(&http_client(), &svc, "k").await;
     assert_eq!(out.record.status, CheckStatus::Error);
-    assert_eq!(out.record.message, "오류: 연결 실패");
+    assert_eq!(out.record.message, "error: connection failed");
 }
 
 #[tokio::test]
@@ -162,7 +162,7 @@ async fn message_never_contains_key() {
         assert!(!out.record.message.contains(key));
         assert!(!out.record.message.contains("echo"));
     }
-    // 연결 실패 메시지에도 키/URL이 없다.
+    // The connection failure message contains no key or URL either.
     let sv = dead_svc();
     let out = check_key(&http_client(), &sv, key).await;
     assert!(!out.record.message.contains(key));

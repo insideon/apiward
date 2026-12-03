@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ModelError {
-    #[error("키 이름 형식이 올바르지 않습니다: `{0}` (예: openai/prod, 소문자·숫자·-·_ 만 사용)")]
+    #[error("invalid key name: `{0}` (e.g. openai/prod; lowercase letters, digits, - and _ only)")]
     InvalidName(String),
 }
 

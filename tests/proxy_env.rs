@@ -1,5 +1,5 @@
-//! 주변 HTTP(S)_PROXY 환경변수가 키를 실은 요청을 다른 곳으로 보내지 못하는지 확인한다.
-//! 환경변수를 바꾸므로 테스트 하나만 있는 별도 바이너리로 둔다.
+//! Checks that ambient HTTP(S)_PROXY variables cannot redirect a key-bearing request elsewhere.
+//! It changes environment variables, so it lives in its own binary with a single test.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -25,7 +25,7 @@ async fn ambient_proxy_env_is_ignored() {
             .mount(m)
             .await;
     }
-    // SAFETY: 이 바이너리의 유일한 테스트이고, 다른 스레드가 환경변수를 읽기 전에 설정한다.
+    // SAFETY: This is the only test in this binary, and the variables are set before any other thread reads them.
     unsafe {
         for v in [
             "HTTP_PROXY",

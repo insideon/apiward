@@ -1,5 +1,5 @@
-//! 내장 서비스 정의와 안전한 목적지 계산.
-//! 진짜 키가 어디로 나갈 수 있는지를 정하는 모듈이므로, 목적지는 항상 서비스 정의의 호스트로 고정한다.
+//! Built-in service definitions and safe destination computation.
+//! This module decides where a real key can be sent, so the destination is always pinned to the host in the service definition.
 
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{HeaderMap, Method};
@@ -34,9 +34,9 @@ pub struct ServiceDef {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouteError {
-    #[error("허용되지 않는 경로입니다")]
+    #[error("path not allowed")]
     BadPath,
-    #[error("목적지가 서비스 호스트를 벗어납니다")]
+    #[error("destination leaves the service host")]
     HostMismatch,
 }
 
@@ -68,7 +68,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// 한 번 디코딩한 결과가 안전한지 검사한다.
+/// Checks whether a once-decoded result is safe.
 fn decoded_is_safe(bytes: &[u8]) -> bool {
     if bytes.iter().any(|&c| c < 0x20 || c == 0x7f || c == b'\\') {
         return false;
@@ -84,14 +84,14 @@ fn validate_rest_path(rest_path: &str) -> Result<(), RouteError> {
         return Err(RouteError::BadPath);
     }
     let lower = rest_path.to_ascii_lowercase();
-    // 인코딩된 `/` 와 `\` 는 거부한다 (이중 인코딩 포함).
+    // Rejects encoded `/` and `\` (including double encoding).
     if ["%2f", "%5c", "%252f", "%255c"]
         .iter()
         .any(|p| lower.contains(p))
     {
         return Err(RouteError::BadPath);
     }
-    // 원문, 1회 디코딩, 2회 디코딩 모두 검사한다.
+    // Checks the raw, once-decoded and twice-decoded forms.
     let once = percent_decode(rest_path);
     let twice = percent_decode(&String::from_utf8_lossy(&once));
     if [rest_path.as_bytes(), &once, &twice]
@@ -117,7 +117,7 @@ impl ServiceDef {
         }
     }
 
-    /// 서비스의 인증 위치에서 값을 꺼낸다.
+    /// Extracts the value from the service's auth location.
     pub fn extract_token(&self, headers: &HeaderMap) -> Option<String> {
         let v = headers.get(self.auth_header_name())?.to_str().ok()?.trim();
         let token = match self.auth {
@@ -134,8 +134,8 @@ impl ServiceDef {
         (!token.is_empty()).then(|| token.to_string())
     }
 
-    /// 들어온 인증 헤더를 모두 지우고 진짜 키를 설정한다.
-    /// 키가 헤더 값으로 쓸 수 없는 문자를 포함하면 인증 헤더 없이 둔다(키를 다른 곳에 쓰지 않는다).
+    /// Removes all incoming auth headers and sets the real key.
+    /// If the key contains characters that are invalid in a header value, no auth header is set (the key is never used elsewhere).
     pub fn apply_key(&self, headers: &mut HeaderMap, key: &str) {
         headers.remove(AUTHORIZATION);
         headers.remove("x-api-key");
@@ -149,7 +149,7 @@ impl ServiceDef {
         }
     }
 
-    /// 키 확인 요청에 함께 보낼 추가 헤더.
+    /// Extra headers to send with key check requests.
     pub fn check_headers(&self) -> HeaderMap {
         let mut h = HeaderMap::new();
         if self.id == "anthropic" {
@@ -191,7 +191,7 @@ fn def(
 ) -> ServiceDef {
     ServiceDef {
         id,
-        upstream: Url::parse(upstream).expect("내장 upstream URL"),
+        upstream: Url::parse(upstream).expect("built-in upstream URL"),
         auth,
         check: CheckSpec {
             method,

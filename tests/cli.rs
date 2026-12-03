@@ -19,7 +19,7 @@ fn cli_reports_daemon_not_running() {
             .args(&args)
             .assert()
             .code(1)
-            .stderr(predicates::str::contains("aw 데몬이 실행 중이 아닙니다"))
+            .stderr(predicates::str::contains("aw daemon is not running"))
             .stderr(predicates::str::contains("aw daemon run"));
     }
 }
@@ -45,5 +45,5 @@ fn unknown_service_is_a_clean_error() {
         .args(["add", "nope/x"])
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("알 수 없는 서비스"));
+        .stderr(predicates::str::contains("unknown service"));
 }

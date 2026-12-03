@@ -7,13 +7,13 @@ use crate::model::{CheckStatus, KeyMeta, Usage};
 
 pub fn status_label(s: CheckStatus) -> &'static str {
     match s {
-        CheckStatus::Ok => "정상",
-        CheckStatus::Invalid => "무효",
-        CheckStatus::Error => "오류",
+        CheckStatus::Ok => "ok",
+        CheckStatus::Invalid => "invalid",
+        CheckStatus::Error => "error",
     }
 }
 
-/// 마지막 확인: `정상 2026-12-03` (로컬 날짜), 없으면 `-`.
+/// Last check: `ok 2026-12-03` (local date), or `-` if none.
 pub fn last_check_label(m: &KeyMeta) -> String {
     match &m.last_check {
         Some(c) => format!(
@@ -48,20 +48,20 @@ pub fn rows(keys: &[KeyMeta], today: NaiveDate) -> Vec<Vec<String>> {
 
 pub fn run() -> CliResult {
     let Response::Keys(keys) = call(&Request::List)? else {
-        return Err("데몬 응답 형식이 올바르지 않습니다".into());
+        return Err("invalid daemon response".into());
     };
     if keys.is_empty() {
-        println!("등록된 키가 없습니다. `aw add openai/prod`로 시작하세요");
+        println!("No keys registered. Start with `aw add openai/prod`");
         return Ok(());
     }
     let mut t = Table::new();
     t.set_header([
-        "이름",
-        "끝자리",
-        "발급 후(일)",
-        "만료까지(일)",
-        "마지막 확인",
-        "연결 프로젝트",
+        "Name",
+        "Ends in",
+        "Age (days)",
+        "Expires in (days)",
+        "Last check",
+        "Linked projects",
     ]);
     for r in rows(&keys, Local::now().date_naive()) {
         t.add_row(r);

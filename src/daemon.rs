@@ -1,7 +1,7 @@
-//! 데몬: 키 저장소를 쥐고 프록시(127.0.0.1)와 관리 소켓을 함께 연다.
+//! Daemon: holds the key store and opens the proxy (127.0.0.1) and the management socket together.
 //!
-//! 프록시와 관리 소켓은 같은 `TokenStore`를 공유하므로 `Link` 결과가 곧바로 프록시에 보인다.
-//! 관리 소켓 응답에는 키 값이 절대 들어가지 않는다.
+//! The proxy and the management socket share one `TokenStore`, so the result of `Link` is visible to the proxy immediately.
+//! Management socket responses never contain a key value.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -31,14 +31,14 @@ use crate::tokens::TokenStore;
 
 const PER_MINUTE: u32 = 120;
 const PER_DAY: u32 = 5000;
-/// 요청 한 줄을 받는 데 허락하는 시간
+/// Time allowed to receive one request line
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// 종료할 때 진행 중인 작업을 기다리는 시간
+/// Time to wait for in-flight work on shutdown
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
-    #[error("설정 폴더를 준비할 수 없습니다 ({path}): {source}")]
+    #[error("cannot prepare config directory ({path}): {source}")]
     Home {
         path: PathBuf,
         #[source]
@@ -46,23 +46,23 @@ pub enum DaemonError {
     },
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("호출 기록 파일을 열 수 없습니다: {0}")]
+    #[error("cannot open call history file: {0}")]
     Log(#[source] io::Error),
-    #[error("프록시 포트를 열 수 없습니다 (127.0.0.1:{port}): {source}")]
+    #[error("cannot open proxy port (127.0.0.1:{port}): {source}")]
     Bind {
         port: u16,
         #[source]
         source: io::Error,
     },
-    #[error("관리 소켓을 열 수 없습니다 ({path}): {source}")]
+    #[error("cannot open management socket ({path}): {source}")]
     Socket {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("데몬이 이미 실행 중입니다 ({0})")]
+    #[error("daemon is already running ({0})")]
     AlreadyRunning(PathBuf),
-    #[error("종료 신호를 기다릴 수 없습니다: {0}")]
+    #[error("cannot wait for shutdown signal: {0}")]
     Signal(#[source] io::Error),
 }
 
@@ -73,7 +73,7 @@ pub struct Daemon {
     services: ServiceLookup,
 }
 
-/// 실행 중인 데몬. `shutdown()`으로 멈춘다.
+/// A running daemon. Stop it with `shutdown()`.
 pub struct DaemonHandle {
     proxy_addr: SocketAddr,
     socket_path: PathBuf,
@@ -82,7 +82,7 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
-    /// 프록시가 실제로 연 주소 (port 0이면 OS가 고른 포트).
+    /// Address the proxy actually bound to (the OS-chosen port if port is 0).
     pub fn bound_proxy_addr(&self) -> SocketAddr {
         self.proxy_addr
     }
@@ -91,7 +91,7 @@ impl DaemonHandle {
         &self.socket_path
     }
 
-    /// 프록시와 소켓을 닫고 소켓 파일을 지운다.
+    /// Closes the proxy and the socket and removes the socket file.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         for mut t in self.tasks {
@@ -103,7 +103,7 @@ impl DaemonHandle {
     }
 }
 
-/// 관리 요청을 처리하는 데 필요한 것들.
+/// Everything needed to handle management requests.
 struct Ctx {
     secrets: Arc<dyn SecretStore>,
     meta: Mutex<MetaStore>,
@@ -111,12 +111,12 @@ struct Ctx {
     log: Arc<CallLog>,
     services: ServiceLookup,
     http: reqwest::Client,
-    /// 상태를 바꾸는 요청은 하나씩 처리한다 (확인 → 저장 사이에 끼어들지 않도록).
+    /// State-changing requests are handled one at a time (so nothing slips in between check and save).
     ops: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
-    /// std 잠금: `.await`를 넘겨 쥐지 않는다.
+    /// std lock: never held across an `.await`.
     fn meta(&self) -> MutexGuard<'_, MetaStore> {
         self.meta.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -127,7 +127,7 @@ impl Daemon {
         Daemon::with_services(home, secrets, port, Arc::new(builtin))
     }
 
-    /// 테스트용: 서비스 정의(업스트림)를 바꿔 끼운다.
+    /// For tests: swaps in service definitions (upstreams).
     pub fn with_services(
         home: PathBuf,
         secrets: Arc<dyn SecretStore>,
@@ -142,7 +142,7 @@ impl Daemon {
         }
     }
 
-    /// 프록시와 관리 소켓을 열고 백그라운드에서 돌린다.
+    /// Opens the proxy and the management socket and runs them in the background.
     pub async fn spawn(self) -> Result<DaemonHandle, DaemonError> {
         let home = self.home;
         paths::ensure_dir(&home).map_err(|source| DaemonError::Home {
@@ -154,7 +154,7 @@ impl Daemon {
         let log = Arc::new(CallLog::open(&home).map_err(DaemonError::Log)?);
         let http = proxy::http_client();
 
-        // 소켓을 먼저 연다: 이미 데몬이 돌고 있으면 포트 충돌보다 AlreadyRunning을 알린다.
+        // Open the socket first: if a daemon is already running, report AlreadyRunning rather than a port conflict.
         let socket_path = home.join("daemon.sock");
         let unix = bind_socket(&socket_path)?;
         let tcp = async {
@@ -211,7 +211,7 @@ impl Daemon {
         })
     }
 
-    /// 프록시와 관리 소켓을 함께 돌리고 Ctrl-C를 받으면 끝낸다.
+    /// Runs the proxy and the management socket together and stops on Ctrl-C.
     pub async fn run(self) -> Result<(), DaemonError> {
         let handle = self.spawn().await?;
         let waited = tokio::signal::ctrl_c().await;
@@ -220,8 +220,8 @@ impl Daemon {
     }
 }
 
-/// 낡은 소켓 파일을 지우고 새로 열어 0600으로 만든다.
-/// 다른 데몬이 그 소켓에서 듣고 있으면 지우지 않는다.
+/// Removes a stale socket file and creates a fresh one with mode 0600.
+/// Does not remove it if another daemon is listening on that socket.
 fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     let err = |source| DaemonError::Socket {
         path: path.to_path_buf(),
@@ -230,7 +230,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     if std::fs::symlink_metadata(path).is_ok() {
         match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => return Err(DaemonError::AlreadyRunning(path.to_path_buf())),
-            // 아무도 듣지 않는 낡은 파일만 지운다.
+            // Only removes stale files nobody is listening on.
             Err(e)
                 if matches!(
                     e.kind(),
@@ -260,25 +260,25 @@ async fn accept_loop(listener: UnixListener, ctx: Arc<Ctx>, mut stopped: watch::
     }
 }
 
-/// 연결 하나: 한 줄 읽고, 한 줄 쓰고, 닫는다.
+/// One connection: read a line, write a line, close.
 async fn serve_conn(ctx: Arc<Ctx>, mut stream: UnixStream) {
     let line = match tokio::time::timeout(REQUEST_TIMEOUT, read_line(&mut stream)).await {
         Ok(Ok(line)) => line,
         _ => return,
     };
     let resp = match line {
-        None => Response::error("요청이 너무 깁니다"),
+        None => Response::error("request too long"),
         Some(line) => match serde_json::from_slice::<Request>(&line) {
             Ok(req) => {
                 drop(line);
                 handle(&ctx, req).await
             }
-            // serde 에러 문구는 입력 값을 되풀이할 수 있으므로 내보내지 않는다.
-            Err(_) => Response::error("요청 형식이 올바르지 않습니다"),
+            // serde error text can echo the input, so it is not exposed.
+            Err(_) => Response::error("invalid request format"),
         },
     };
     let mut out = serde_json::to_vec(&resp).unwrap_or_else(|_| {
-        r#"{"error":{"message":"응답을 만들 수 없습니다"}}"#
+        r#"{"error":{"message":"could not build response"}}"#
             .as_bytes()
             .to_vec()
     });
@@ -287,9 +287,9 @@ async fn serve_conn(ctx: Arc<Ctx>, mut stream: UnixStream) {
     let _ = stream.shutdown().await;
 }
 
-/// 줄바꿈까지 읽는다. 키 값이 담길 수 있으므로 버퍼는 지워지는 타입이고,
-/// 재할당으로 사본이 남지 않도록 처음부터 최대 크기로 잡는다.
-/// 너무 길면 `Ok(None)`.
+/// Reads up to the newline. The buffer may hold a key value, so it is a wiping type,
+/// allocated at maximum size up front so reallocation leaves no copies.
+/// Returns `Ok(None)` if the line is too long.
 async fn read_line(stream: &mut UnixStream) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE));
     let mut chunk = [0u8; 4096];
@@ -351,8 +351,8 @@ async fn handle(ctx: &Ctx, req: Request) -> Response {
                 .await
             {
                 Ok(Ok(calls)) => Ok(Response::Calls(calls)),
-                Ok(Err(e)) => Err(format!("호출 기록을 읽을 수 없습니다: {e}")),
-                Err(_) => Err("호출 기록을 읽을 수 없습니다".into()),
+                Ok(Err(e)) => Err(format!("could not read call history: {e}")),
+                Err(_) => Err("could not read call history".into()),
             }
         }
     };
@@ -364,10 +364,10 @@ fn parse_name(name: &str) -> Result<KeyName, String> {
 }
 
 fn not_registered(name: &KeyName) -> String {
-    format!("등록되지 않은 키입니다: {name}")
+    format!("key not registered: {name}")
 }
 
-/// 이름이 형식에 맞고 등록되어 있는지.
+/// Whether the name is well-formed and registered.
 fn registered(ctx: &Ctx, name: &str) -> Result<KeyName, String> {
     let name = parse_name(name)?;
     if ctx.meta().get(&name).is_none() {
@@ -388,12 +388,12 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     let name = parse_name(name)?;
     let svc = (ctx.services)(&name.service).ok_or_else(|| {
         format!(
-            "알 수 없는 서비스: {}, 계획 2에서 사용자 정의 서비스 지원",
+            "unknown service: {} (custom services are not supported yet)",
             name.service
         )
     })?;
     if ctx.meta().get(&name).is_some() {
-        return Err(format!("이미 등록됨: {name}, rotate를 쓰세요"));
+        return Err(format!("already registered: {name}; use rotate"));
     }
 
     let checked = if new.skip_check {
@@ -402,7 +402,7 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
         let out = check_key(&ctx.http, &svc, &secret).await;
         if out.record.status != CheckStatus::Ok {
             return Err(format!(
-                "키 확인에 실패해 저장하지 않았습니다 ({name}): {}",
+                "key check failed, not stored ({name}): {}",
                 out.record.message
             ));
         }
@@ -412,11 +412,11 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     let hint = hint_of(&secret);
     let secrets = ctx.secrets.clone();
     let key = name.clone();
-    // 키 값은 이 클로저 안에서 쓰이고 지워진다.
+    // The key value is used and wiped inside this closure.
     match tokio::task::spawn_blocking(move || secrets.set(&key, &secret)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("키를 저장할 수 없습니다: {e}")),
-        Err(_) => return Err("키를 저장할 수 없습니다".into()),
+        Ok(Err(e)) => return Err(format!("could not store key: {e}")),
+        Err(_) => return Err("could not store key".into()),
     }
 
     let meta = KeyMeta {
@@ -434,7 +434,7 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     let saved = {
         let mut m = ctx.meta();
         m.upsert(meta).and_then(|()| {
-            m.record(&name, HistoryKind::Added, "등록")?;
+            m.record(&name, HistoryKind::Added, "added")?;
             if let Some(c) = &checked {
                 m.record(&name, HistoryKind::Checked, &c.record.message)?;
             }
@@ -442,7 +442,7 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
         })
     };
     if let Err(e) = saved {
-        // 메타데이터가 없으면 키도 남기지 않는다.
+        // Without metadata, the key is not kept either.
         let secrets = ctx.secrets.clone();
         let key = name.clone();
         let _ = tokio::task::spawn_blocking(move || secrets.delete(&key)).await;
@@ -482,14 +482,14 @@ fn error_outcome(message: &str) -> CheckOutcome {
 
 async fn check_one(ctx: &Ctx, name: &KeyName) -> CheckOutcome {
     let Some(svc) = (ctx.services)(&name.service) else {
-        return error_outcome("오류: 알 수 없는 서비스");
+        return error_outcome("error: unknown service");
     };
     let secrets = ctx.secrets.clone();
     let key = name.clone();
     match tokio::task::spawn_blocking(move || secrets.get(&key)).await {
         Ok(Ok(Some(secret))) => check_key(&ctx.http, &svc, &secret).await,
-        Ok(Ok(None)) => error_outcome("오류: 저장소에 키가 없습니다"),
-        _ => error_outcome("오류: 키 저장소를 읽을 수 없습니다"),
+        Ok(Ok(None)) => error_outcome("error: key not found in store"),
+        _ => error_outcome("error: could not read key store"),
     }
 }
 
@@ -506,7 +506,7 @@ async fn check(ctx: &Ctx, name: Option<&str>) -> Outcome {
             let mut m = ctx.meta();
             if let Some(mut meta) = m.get(&name) {
                 meta.last_check = Some(out.record.clone());
-                // github 만료일은 사용자가 비워 둔 경우에만 채운다.
+                // The github expiry date is filled in only when the user left it empty.
                 if meta.expires_at.is_none() {
                     meta.expires_at = out.expires_at;
                 }
@@ -562,7 +562,7 @@ async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
     if removed {
         let mut m = ctx.meta();
         let recorded = match m.get(&name) {
-            // 사용처 = 토큰이 발급된 프로젝트. 토큰을 지웠으니 사용처도 지운다.
+            // Usage = the project the token was issued for. The token is gone, so the usage is removed too.
             Some(mut meta) => {
                 meta.usages
                     .retain(|u| !matches!(u, Usage::Project { path } if *path == project));
@@ -577,7 +577,7 @@ async fn unlink(ctx: &Ctx, name: &str, project: PathBuf) -> Outcome {
             None => Err(StoreError::UnknownKey(name.clone())),
         };
         match recorded {
-            // 메타데이터 없이 남아 있던 토큰이면 기록할 곳이 없다.
+            // A token left over without metadata has nowhere to be recorded.
             Ok(()) | Err(StoreError::UnknownKey(_)) => {}
             Err(e) => return Err(e.to_string()),
         }

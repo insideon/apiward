@@ -17,11 +17,11 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 /// Never carries a secret value; only a status code / description.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("키체인 오류: {0}")]
+    #[error("keychain error: {0}")]
     Backend(String),
-    #[error("저장된 값이 올바른 UTF-8이 아닙니다")]
+    #[error("stored value is not valid UTF-8")]
     InvalidUtf8,
-    #[error("저장소 잠금 오류")]
+    #[error("store lock error")]
     Poisoned,
 }
 

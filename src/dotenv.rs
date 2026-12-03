@@ -1,9 +1,9 @@
-//! `.env` 파일의 지정한 줄만 고치는 최소 편집기. 주석, 다른 줄, 순서는 그대로 둔다.
+//! A minimal editor that changes only the given lines of a `.env` file. Comments, other lines and ordering are left untouched.
 
 use std::io;
 use std::path::Path;
 
-/// 줄이 `[export ]NAME=...` 꼴이고 NAME이 `names`에 있으면 (export 접두 여부, 줄바꿈)을 돌려준다.
+/// If the line looks like `[export ]NAME=...` and NAME is in `names`, returns (has export prefix, line ending).
 fn split_line<'a>(line: &'a str, names: &[&str]) -> Option<(bool, &'a str)> {
     let body = line.trim_end_matches(['\r', '\n']);
     let eol = &line[body.len()..];
@@ -24,7 +24,7 @@ fn read(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// 내용이 같으면 쓰지 않는다. 심볼릭 링크는 가리키는 파일에 쓰고, 기존 파일의 권한은 유지한다.
+/// Does not write if the content is unchanged. Symlinks are written through to their target, and existing file permissions are kept.
 fn write_env(path: &Path, current: Option<&str>, new: &str) -> io::Result<()> {
     if current == Some(new) {
         return Ok(());
@@ -42,7 +42,7 @@ fn write_env(path: &Path, current: Option<&str>, new: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 같은 이름의 줄은 값만 바꾸고, 없으면 끝에 추가한다. 파일이 없으면 0600으로 만든다.
+/// Lines with the same name get only their value replaced; missing ones are appended. A missing file is created with mode 0600.
 pub fn upsert(path: &Path, pairs: &[(&str, &str)]) -> io::Result<()> {
     let names: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
     let mut seen = vec![false; pairs.len()];
@@ -75,7 +75,7 @@ pub fn upsert(path: &Path, pairs: &[(&str, &str)]) -> io::Result<()> {
     write_env(path, current.as_deref(), &out)
 }
 
-/// 지정한 이름의 줄만 지운다. 파일이 없으면 아무 일도 하지 않는다.
+/// Removes only the lines with the given names. Does nothing if the file does not exist.
 pub fn remove(path: &Path, names: &[&str]) -> io::Result<()> {
     let Some(content) = read(path)? else {
         return Ok(());
