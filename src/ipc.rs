@@ -147,8 +147,14 @@ impl Response {
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
-    #[error("aw daemon is not running. Start it with `aw daemon run`.")]
+    #[error(
+        "aw daemon is not running. Start it with `sudo launchctl kickstart -k system/dev.apiward.daemon`."
+    )]
     DaemonNotRunning,
+    #[error("apiward is not installed. Run `sudo aw install`.")]
+    NotInstalled,
+    #[error("refusing to talk to a socket not owned by _apiward")]
+    WrongPeer,
     #[error("cannot communicate with daemon: {0}")]
     Io(#[from] io::Error),
     #[error("invalid daemon response")]
@@ -157,9 +163,17 @@ pub enum IpcError {
     Timeout,
 }
 
-/// Sends one request and receives one response (blocking).
-pub fn send(socket: &Path, req: &Request) -> Result<Response, IpcError> {
-    send_with_timeout(socket, req, read_timeout_for(req))
+/// Sends one request and receives one response (blocking), but only after
+/// confirming the socket's peer runs as `expected_uid`. `None` means the
+/// service account does not exist, so apiward is not installed. No byte is
+/// written before the check passes, so a fake daemon never sees a key.
+pub fn send_checked(
+    socket: &Path,
+    expected_uid: Option<u32>,
+    req: &Request,
+) -> Result<Response, IpcError> {
+    let uid = expected_uid.ok_or(IpcError::NotInstalled)?;
+    send_with_timeout(socket, Some(uid), req, read_timeout_for(req))
 }
 
 fn read_timeout_for(req: &Request) -> Duration {
@@ -171,6 +185,7 @@ fn read_timeout_for(req: &Request) -> Duration {
 
 fn send_with_timeout(
     socket: &Path,
+    expected_uid: Option<u32>,
     req: &Request,
     read_timeout: Duration,
 ) -> Result<Response, IpcError> {
@@ -186,14 +201,37 @@ fn send_with_timeout(
         }
         Err(e) => return Err(IpcError::Io(e)),
     };
+    if let Some(expected) = expected_uid {
+        let (peer, _gid) = nix::unistd::getpeereid(&stream).map_err(io::Error::from)?;
+        if peer.as_raw() != expected {
+            return Err(IpcError::WrongPeer);
+        }
+    }
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
     // The buffer may hold the key value from `Add`, so it is wiped after use.
     let mut line = Zeroizing::new(serde_json::to_string(req).map_err(|_| IpcError::Protocol)?);
     line.push('\n');
-    (&stream).write_all(line.as_bytes())?;
+    let write_result = (&stream).write_all(line.as_bytes());
     drop(line);
+    if let Err(e) = write_result {
+        // A daemon that refuses this user answers and closes without reading,
+        // so the write may fail while a response is already waiting.
+        if matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            let mut early = String::new();
+            let _ = BufReader::new(&stream)
+                .take(MAX_RESPONSE)
+                .read_line(&mut early);
+            if let Ok(resp) = serde_json::from_str::<Response>(&early) {
+                return Ok(resp);
+            }
+        }
+        return Err(IpcError::Io(e));
+    }
 
     let mut reader = BufReader::new(&stream).take(MAX_RESPONSE);
     let mut resp = String::new();
@@ -253,10 +291,99 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             drop(s);
         });
-        let err = send_with_timeout(&p, &Request::List, Duration::from_millis(100)).unwrap_err();
+        let err =
+            send_with_timeout(&p, None, &Request::List, Duration::from_millis(100)).unwrap_err();
         assert!(matches!(err, IpcError::Timeout), "{err:?}");
         assert_eq!(err.to_string(), "daemon did not respond in time");
         t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sock(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("awi-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("s.sock"), dir)
+    }
+
+    #[test]
+    fn cli_refuses_wrong_peer_uid() {
+        let (p, dir) = sock("wrong");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            buf
+        });
+        let wrong = crate::platform::current_uid() + 1;
+        let err = send_checked(&p, Some(wrong), &Request::List).unwrap_err();
+        assert!(matches!(err, IpcError::WrongPeer), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "refusing to talk to a socket not owned by _apiward"
+        );
+        // The client closed without writing anything.
+        assert!(t.join().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_expected_peer() {
+        let (p, dir) = sock("ok");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        let t = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            (&s).write_all(b"\"ok\"\n").unwrap();
+            line
+        });
+        let uid = crate::platform::current_uid();
+        let resp = send_checked(&p, Some(uid), &Request::List).unwrap();
+        assert_eq!(resp, Response::Ok);
+        assert!(t.join().unwrap().contains("\"list\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_service_account_means_not_installed() {
+        let (p, dir) = sock("ni");
+        let err = send_checked(&p, None, &Request::List).unwrap_err();
+        assert!(matches!(err, IpcError::NotInstalled), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "apiward is not installed. Run `sudo aw install`."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_error_response_survives_write_failure() {
+        let (p, dir) = sock("early");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        let t = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut s = s;
+            let msg =
+                serde_json::to_string(&Response::error("this user is not allowed to use apiward"))
+                    .unwrap();
+            writeln!(s, "{msg}").unwrap();
+            // Close without reading.
+        });
+        let uid = crate::platform::current_uid();
+        // Big request so the write can hit a closed peer.
+        let req = Request::Add {
+            name: "x".into(),
+            secret: Zeroizing::new("s".repeat(60_000)),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            expires_at: None,
+            memo: String::new(),
+            skip_check: true,
+        };
+        let resp = send_checked(&p, Some(uid), &req);
+        t.join().unwrap();
+        assert!(matches!(resp, Ok(Response::Error { .. })), "{resp:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

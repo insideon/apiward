@@ -1,4 +1,4 @@
-//! `aw` command line: parse args -> build request -> `ipc::send` -> print.
+//! `aw` command line: parse args -> build request -> `ipc::send_checked` -> print.
 
 pub mod add;
 pub mod check;
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::ipc::{self, Request, Response};
-use crate::paths;
+use crate::{paths, platform};
 
 /// Error message shown to the user.
 pub type CliResult<T = ()> = Result<T, String>;
@@ -89,9 +89,22 @@ pub enum DaemonCmd {
     Run,
 }
 
+/// Uid the daemon must run as. Debug builds with `APIWARD_TEST_SOCKET` expect the
+/// current user (the test daemon runs as the test process); otherwise `_apiward`,
+/// or `None` when that account does not exist.
+fn expected_daemon_uid() -> Option<u32> {
+    #[cfg(debug_assertions)]
+    if paths::client_socket_override().is_some() {
+        return Some(platform::current_uid());
+    }
+    platform::lookup_uid(platform::service_account())
+        .ok()
+        .flatten()
+}
+
 /// Sends a request to the daemon and turns errors reported by the daemon into `Err`.
 pub fn call(req: &Request) -> CliResult<Response> {
-    match ipc::send(&paths::client_socket(), req) {
+    match ipc::send_checked(&paths::client_socket(), expected_daemon_uid(), req) {
         Ok(Response::Error { message }) => Err(message),
         Ok(r) => Ok(r),
         Err(e) => Err(e.to_string()),
@@ -134,6 +147,14 @@ pub fn run(cli: Cli) -> CliResult {
 }
 
 fn run_daemon() -> CliResult {
+    let service_uid = platform::lookup_uid(platform::service_account())
+        .ok()
+        .flatten();
+    if service_uid != Some(platform::current_uid()) {
+        return Err(
+            "aw daemon run must be started by launchd as _apiward. Use `sudo aw install`.".into(),
+        );
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

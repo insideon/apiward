@@ -42,10 +42,12 @@ impl Harness {
     }
     async fn call(&self, req: Request) -> Response {
         let sock = self.sock();
-        tokio::task::spawn_blocking(move || ipc::send(&sock, &req))
-            .await
-            .unwrap()
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            ipc::send_checked(&sock, Some(apiward::platform::current_uid()), &req)
+        })
+        .await
+        .unwrap()
+        .unwrap()
     }
     async fn stop(mut self) {
         self.handle.take().unwrap().shutdown().await;
@@ -539,10 +541,12 @@ async fn socket_is_0666_and_peer_checked() {
     assert_eq!(data_mode, 0o700);
     // Anyone may connect, but the peer uid decides: the current user is allowed.
     let s = sock.clone();
-    let resp = tokio::task::spawn_blocking(move || ipc::send(&s, &Request::List))
-        .await
-        .unwrap()
-        .unwrap();
+    let resp = tokio::task::spawn_blocking(move || {
+        ipc::send_checked(&s, Some(apiward::platform::current_uid()), &Request::List)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(resp, Response::Keys(vec![]));
     handle.shutdown().await;
     assert!(!sock.exists(), "the socket file is removed on shutdown");
@@ -848,10 +852,16 @@ async fn stale_socket_is_replaced() {
     .await
     .unwrap();
     let sock = handle.socket_path().to_path_buf();
-    let resp = tokio::task::spawn_blocking(move || ipc::send(&sock, &Request::List))
-        .await
-        .unwrap()
-        .unwrap();
+    let resp = tokio::task::spawn_blocking(move || {
+        ipc::send_checked(
+            &sock,
+            Some(apiward::platform::current_uid()),
+            &Request::List,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(resp, Response::Keys(vec![]));
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -897,7 +907,11 @@ fn request_wire_format_is_tagged() {
 fn send_reports_daemon_not_running() {
     let missing = Path::new("/tmp/awd-missing-socket/aw.sock");
     assert!(matches!(
-        ipc::send(missing, &Request::List),
+        ipc::send_checked(
+            missing,
+            Some(apiward::platform::current_uid()),
+            &Request::List
+        ),
         Err(IpcError::DaemonNotRunning)
     ));
     // A socket file that exists but nobody listens on -> connection refused
@@ -906,7 +920,7 @@ fn send_reports_daemon_not_running() {
     let p = dir.join("aw.sock");
     drop(std::os::unix::net::UnixListener::bind(&p).unwrap());
     assert!(matches!(
-        ipc::send(&p, &Request::List),
+        ipc::send_checked(&p, Some(apiward::platform::current_uid()), &Request::List),
         Err(IpcError::DaemonNotRunning)
     ));
     let _ = std::fs::remove_dir_all(&dir);
