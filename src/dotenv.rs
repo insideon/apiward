@@ -24,12 +24,31 @@ fn read(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// 내용이 같으면 쓰지 않는다. 심볼릭 링크는 가리키는 파일에 쓰고, 기존 파일의 권한은 유지한다.
+fn write_env(path: &Path, current: Option<&str>, new: &str) -> io::Result<()> {
+    if current == Some(new) {
+        return Ok(());
+    }
+    let target = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    crate::paths::write_atomic(&target, new.as_bytes())?;
+    if let Some(perm) = mode {
+        std::fs::set_permissions(&target, perm)?;
+    }
+    Ok(())
+}
+
 /// 같은 이름의 줄은 값만 바꾸고, 없으면 끝에 추가한다. 파일이 없으면 0600으로 만든다.
 pub fn upsert(path: &Path, pairs: &[(&str, &str)]) -> io::Result<()> {
     let names: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
     let mut seen = vec![false; pairs.len()];
     let mut out = String::new();
-    for line in read(path)?.unwrap_or_default().split_inclusive('\n') {
+    let current = read(path)?;
+    for line in current.as_deref().unwrap_or_default().split_inclusive('\n') {
         match split_line(line, &names) {
             Some((exported, eol)) => {
                 let body = line.trim_start();
@@ -53,7 +72,7 @@ pub fn upsert(path: &Path, pairs: &[(&str, &str)]) -> io::Result<()> {
             out.push_str(&format!("{k}={v}\n"));
         }
     }
-    crate::paths::write_atomic(path, out.as_bytes())
+    write_env(path, current.as_deref(), &out)
 }
 
 /// 지정한 이름의 줄만 지운다. 파일이 없으면 아무 일도 하지 않는다.
@@ -65,7 +84,7 @@ pub fn remove(path: &Path, names: &[&str]) -> io::Result<()> {
         .split_inclusive('\n')
         .filter(|l| split_line(l, names).is_none())
         .collect();
-    crate::paths::write_atomic(path, out.as_bytes())
+    write_env(path, Some(&content), &out)
 }
 
 #[cfg(test)]
@@ -147,6 +166,46 @@ mod tests {
         std::fs::write(&p, "# c\nA=1\nOPENAI_API_KEY=aw\nOPENAI_BASE_URL=u\nB=2\n").unwrap();
         remove(&p, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "# c\nA=1\nB=2\n");
+    }
+
+    #[test]
+    fn upsert_preserves_existing_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".env");
+        std::fs::write(&p, "A=1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        upsert(&p, &[("B", "2")]).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "A=1\nB=2\n");
+    }
+
+    #[test]
+    fn symlinked_env_stays_a_symlink_and_target_is_updated() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("real.env");
+        std::fs::write(&target, "A=1\n").unwrap();
+        let link = d.path().join(".env");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        upsert(&link, &[("B", "2")]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "A=1\nB=2\n");
+        remove(&link, &["B"]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "A=1\n");
+    }
+
+    #[test]
+    fn unchanged_content_is_not_rewritten() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".env");
+        std::fs::write(&p, "A=1\nK=v\n").unwrap();
+        let ino = std::fs::metadata(&p).unwrap().ino();
+        remove(&p, &["NOPE"]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino);
+        upsert(&p, &[("K", "v")]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino);
     }
 
     #[test]
