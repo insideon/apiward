@@ -1,32 +1,44 @@
 # apiward (`aw`)
 
 > **Early stage: use test keys only, not production keys.**
-> Keychain access control (ACL), Touch ID confirmation and code signing are not implemented yet. Until they are, another process running as your user can read keys from the Keychain directly. For now, use apiward only to try out key storage and the proxy flow.
+> macOS only for now. Human confirmation (for example Touch ID) is not implemented yet, so a process running as your user can still delete keys or register new ones through the daemon. It can't read key values. Until confirmation lands, use apiward only to try out key storage and the proxy flow.
 
-apiward is a local proxy for macOS that sends your external API calls (OpenAI, Anthropic and others) on your app's behalf. Only the local daemon holds the real API keys, in the macOS Keychain. Your app's `.env`, and any AI coding agent that reads it, only ever sees a meaningless **placeholder token** and the proxy's address. If the app leaks or `.env` gets committed, the real key stays put.
+apiward is a local proxy for macOS that sends your external API calls (OpenAI, Anthropic and others) on your app's behalf. Only the daemon holds the real API keys. It runs as its own macOS account, `_apiward`, and keeps them in an encrypted vault that only that account can read. Your app's `.env`, and any AI coding agent that reads it, only ever sees a meaningless **placeholder token** and the proxy's address. If the app leaks or `.env` gets committed, the real key stays put.
 
 ```
 app (.env: placeholder token + proxy URL)
    │  http://127.0.0.1:7777/openai/v1/...
    ▼
-aw daemon ── check placeholder → swap in real key from Keychain ──▶ api.openai.com
-   ▲                                                                  │
-   └────────── response (any real key in it is redacted) ◀────────────┘
+aw daemon (account _apiward) ── check placeholder → swap in real key from the vault ──▶ api.openai.com
+   ▲                                                                                      │
+   └────────────────── response (any real key in it is redacted) ◀────────────────────────┘
 ```
 
-## Build and run
+## Install
 
 If you installed Rust with Homebrew's rustup, add it to your PATH first.
 
 ```sh
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
-cargo build --release
-./target/release/aw daemon run      # keep this terminal open; Ctrl-C to stop
+cargo build --release && sudo ./target/release/aw install
 ```
 
-- The proxy listens on `127.0.0.1:7777` by default. Change the port with `APIWARD_PORT` or `aw daemon run --port`. The `aw` commands and the daemon must use the same port.
-- Settings and the call log are stored in `APIWARD_HOME` (default `~/.config/apiward`).
-- Every other `aw` command needs the daemon to be running.
+`sudo aw install` needs administrator rights and does this:
+
+- copies the `aw` binary to `/usr/local/libexec/apiward/aw`, where your own account can't modify it;
+- creates the `_apiward` account if it doesn't exist;
+- creates the data folder `/Library/Application Support/apiward` (owned by `_apiward`);
+- registers and starts the launchd daemon `dev.apiward.daemon`, which runs at boot as `_apiward`;
+- adds you (the user who ran `sudo`) to the users allowed to use the daemon.
+
+Notes:
+
+- Build and install in one go, as above, and don't let an AI agent touch `target/` in between. Root copies whatever binary is there.
+- The install refuses to continue if any folder on the path to `/usr/local/libexec/apiward` (including `/usr/local`) isn't owned by root, is writable by anyone else, or is a symlink. This can happen on Intel Macs, where Homebrew owns `/usr/local`.
+- To upgrade, build again and rerun `sudo aw install`. Your keys and data are kept.
+- `sudo aw uninstall` stops the daemon and removes the binary and the launchd entry, but keeps your data. `sudo aw uninstall --purge` also deletes all keys and data and the `_apiward` account. It asks you to type `purge` first.
+- After installing, `aw` commands run as you, without sudo. The proxy listens on `127.0.0.1:7777` by default. The port and the list of allowed users are in `/Library/Application Support/apiward/config.toml`.
+- `aw` talks to the daemon through a socket and refuses to talk to a socket that `_apiward` doesn't own, so a fake daemon can't collect the keys you type. The daemon only serves users listed in `config.toml`, and each user only sees their own keys.
 
 ## Usage
 
@@ -68,13 +80,18 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 - Any process that has a placeholder token, AI agents included, **can make API calls** through the proxy. It can't steal the key, but it can spend your quota. Use the call log (`aw log`) and the per-token rate limits (fixed at 120 per minute and 5,000 per day for now) to keep an eye on it.
 - apiward only handles keys for external APIs. Secrets your app uses itself, such as `APP_KEY` or database passwords, are out of scope.
 - It can't protect against a leak on the service's side, or against a compromised Mac (for example, an attacker with admin rights).
-- It can't protect you if you approve a macOS Keychain or Touch ID prompt without reading it.
 - SDKs that can't change their base URL, and non-HTTP protocols, aren't supported.
 - Compressed upstream responses aren't supported. The proxy asks upstream for `accept-encoding: identity` and refuses a compressed response with a 502.
 - Redaction matches the key's exact bytes: the full key, and the first 16 characters of keys 20 characters or longer, even across stream chunks. A response that returns the key encoded differently (for example JSON-escaped) won't be redacted.
-- The early-stage limits above (no Keychain ACL, no Touch ID, no code signing) still apply.
+- If your account has passwordless `sudo`, an AI agent running as you can become an administrator too, and apiward can't stop that.
+- An administrator (root) can always read the vault.
+- Until human confirmation is added, an agent running as your user can delete keys or register new ones through the daemon. It still can't read key values.
 
 ## Not implemented yet
 
-- Plan 2: `rotate`, `edit`, `rm`, `import`, `usage add`, `service add` (custom services)
-- Plan 3: Touch ID confirmation, Keychain access control (ACL), code signing, `lock`/`unlock`, `daemon install` (run at login with launchd)
+apiward supports macOS only for now.
+
+- Plan 3: key management (`rotate`, `edit`, `rm`, `usage add`, `import`, `service add`/`service edit` for custom services)
+- Plan 4: security hardening (human confirmation, `lock`/`unlock`, release signing)
+- Plan 5: Linux
+- Plan 6: Windows
