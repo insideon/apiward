@@ -168,10 +168,12 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "path not allowed");
     };
 
-    // 6. Real key (on a blocking thread, since Keychain access can block)
+    // 6. Real key (on a blocking thread, since vault I/O can block)
     let secrets = st.secrets.clone();
+    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
+    let owner = crate::platform::current_uid();
     let name = binding.key.clone();
-    let key = match tokio::task::spawn_blocking(move || secrets.get(&name)).await {
+    let key = match tokio::task::spawn_blocking(move || secrets.get(owner, &name)).await {
         Ok(Ok(Some(k))) => k,
         _ => return error(StatusCode::BAD_GATEWAY, "key not found in store"),
     };

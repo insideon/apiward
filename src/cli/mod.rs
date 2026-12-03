@@ -145,11 +145,11 @@ fn run_daemon(port: u16) -> CliResult {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start runtime: {e}"))?;
-    let daemon = crate::daemon::Daemon::new(
-        dirs.clone(),
-        Arc::new(crate::secret_store::KeychainStore::new()),
-        port,
-    );
+    crate::paths::ensure_dir(&dirs.data_dir)
+        .map_err(|e| format!("cannot create data directory: {e}"))?;
+    let vault = crate::vault::VaultStore::open(&dirs.vault_key(), &dirs.vault())
+        .map_err(|e| format!("cannot open vault: {e}"))?;
+    let daemon = crate::daemon::Daemon::new(dirs.clone(), Arc::new(vault), port);
     println!(
         "proxy 127.0.0.1:{port} · socket {}",
         dirs.socket().display()

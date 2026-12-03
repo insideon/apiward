@@ -15,3 +15,4 @@ pub mod redact;
 pub mod secret_store;
 pub mod services;
 pub mod tokens;
+pub mod vault;

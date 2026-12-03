@@ -49,7 +49,9 @@ async fn ambient_proxy_env_is_ignored() {
     let mut tokens = TokenStore::open(&dir).unwrap();
     let token = tokens.issue(&key, Path::new("/p")).unwrap().token;
     let secrets = MemoryStore::default();
-    secrets.set(&key, "sk-real").unwrap();
+    secrets
+        .set(apiward::platform::current_uid(), &key, "sk-real")
+        .unwrap();
     let upstream = Url::parse(&up.uri()).unwrap();
     let state = ProxyState {
         secrets: Arc::new(secrets),

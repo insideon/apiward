@@ -25,16 +25,22 @@ struct CountingStore {
 impl SecretStore for CountingStore {
     fn get(
         &self,
+        owner: u32,
         name: &KeyName,
     ) -> Result<Option<zeroize::Zeroizing<String>>, apiward::secret_store::StoreError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
-        self.inner.get(name)
+        self.inner.get(owner, name)
     }
-    fn set(&self, name: &KeyName, value: &str) -> Result<(), apiward::secret_store::StoreError> {
-        self.inner.set(name, value)
+    fn set(
+        &self,
+        owner: u32,
+        name: &KeyName,
+        value: &str,
+    ) -> Result<(), apiward::secret_store::StoreError> {
+        self.inner.set(owner, name, value)
     }
-    fn delete(&self, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
-        self.inner.delete(name)
+    fn delete(&self, owner: u32, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
+        self.inner.delete(owner, name)
     }
 }
 
@@ -85,9 +91,15 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         inner: MemoryStore::default(),
         gets: secret_gets.clone(),
     };
-    secrets.set(&openai, KEY).unwrap();
-    secrets.set(&anthropic, "sk-ant-real").unwrap();
-    secrets.set(&github, "ghp_real").unwrap();
+    secrets
+        .set(apiward::platform::current_uid(), &openai, KEY)
+        .unwrap();
+    secrets
+        .set(apiward::platform::current_uid(), &anthropic, "sk-ant-real")
+        .unwrap();
+    secrets
+        .set(apiward::platform::current_uid(), &github, "ghp_real")
+        .unwrap();
 
     let upstream = Url::parse(upstream).unwrap();
     let state = ProxyState {

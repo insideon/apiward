@@ -413,9 +413,11 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
 
     let hint = hint_of(&secret);
     let secrets = ctx.secrets.clone();
+    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
+    let owner = crate::platform::current_uid();
     let key = name.clone();
     // The key value is used and wiped inside this closure.
-    match tokio::task::spawn_blocking(move || secrets.set(&key, &secret)).await {
+    match tokio::task::spawn_blocking(move || secrets.set(owner, &key, &secret)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("could not store key: {e}")),
         Err(_) => return Err("could not store key".into()),
@@ -446,8 +448,10 @@ async fn add(ctx: &Ctx, name: &str, secret: Zeroizing<String>, new: NewKey) -> O
     if let Err(e) = saved {
         // Without metadata, the key is not kept either.
         let secrets = ctx.secrets.clone();
+        // Interim owner until per-peer owners land (plan 2 tasks 4/5).
+        let owner = crate::platform::current_uid();
         let key = name.clone();
-        let _ = tokio::task::spawn_blocking(move || secrets.delete(&key)).await;
+        let _ = tokio::task::spawn_blocking(move || secrets.delete(owner, &key)).await;
         return Err(e.to_string());
     }
     Ok(Response::Ok)
@@ -487,8 +491,10 @@ async fn check_one(ctx: &Ctx, name: &KeyName) -> CheckOutcome {
         return error_outcome("error: unknown service");
     };
     let secrets = ctx.secrets.clone();
+    // Interim owner until per-peer owners land (plan 2 tasks 4/5).
+    let owner = crate::platform::current_uid();
     let key = name.clone();
-    match tokio::task::spawn_blocking(move || secrets.get(&key)).await {
+    match tokio::task::spawn_blocking(move || secrets.get(owner, &key)).await {
         Ok(Ok(Some(secret))) => check_key(&ctx.http, &svc, &secret).await,
         Ok(Ok(None)) => error_outcome("error: key not found in store"),
         _ => error_outcome("error: could not read key store"),

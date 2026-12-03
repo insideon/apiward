@@ -133,7 +133,14 @@ async fn add_then_list_shows_meta_without_secret() {
 
     assert_eq!(h.call(add("openai/prod", KEY, false)).await, Response::Ok);
     let name = KeyName::parse("openai/prod").unwrap();
-    assert_eq!(h.secrets.get(&name).unwrap().unwrap().as_str(), KEY);
+    assert_eq!(
+        h.secrets
+            .get(apiward::platform::current_uid(), &name)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        KEY
+    );
 
     let resp = h.call(Request::List).await;
     assert!(!json(&resp).contains("sk-real"), "{}", json(&resp));
@@ -176,7 +183,12 @@ async fn add_rejects_failing_key() {
     assert!(!message.contains("sk-real"), "{message}");
     assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
     let name = KeyName::parse("openai/prod").unwrap();
-    assert!(h.secrets.get(&name).unwrap().is_none());
+    assert!(
+        h.secrets
+            .get(apiward::platform::current_uid(), &name)
+            .unwrap()
+            .is_none()
+    );
     h.stop().await;
 }
 
