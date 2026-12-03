@@ -2,6 +2,7 @@ pub mod calllog;
 pub mod check;
 pub mod cli;
 pub mod clipboard;
+pub mod config;
 pub mod daemon;
 pub mod dotenv;
 pub mod ipc;
