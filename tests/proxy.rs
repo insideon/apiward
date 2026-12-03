@@ -1,0 +1,515 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use apiward::calllog::CallLog;
+use apiward::model::KeyName;
+use apiward::proxy::{self, ProxyState};
+use apiward::ratelimit::RateLimiter;
+use apiward::secret_store::{MemoryStore, SecretStore};
+use apiward::services::builtin;
+use apiward::tokens::TokenStore;
+use url::Url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const KEY: &str = "sk-real";
+
+struct Harness {
+    base: String,
+    openai_token: String,
+    anthropic_token: String,
+    /// 저장소에 값이 없는 키(`openai/gone`)에 묶인 토큰
+    gone_token: String,
+    dir: PathBuf,
+    client: reqwest::Client,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tmp_dir() -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "aw-proxy-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
+    let dir = tmp_dir();
+    let mut tokens = TokenStore::open(&dir).unwrap();
+    let openai = KeyName::parse("openai/prod").unwrap();
+    let anthropic = KeyName::parse("anthropic/x").unwrap();
+    let openai_token = tokens.issue(&openai, Path::new("/p")).unwrap().token;
+    let anthropic_token = tokens.issue(&anthropic, Path::new("/p")).unwrap().token;
+    let gone = KeyName::parse("openai/gone").unwrap();
+    let gone_token = tokens.issue(&gone, Path::new("/p")).unwrap().token;
+
+    let secrets = MemoryStore::default();
+    secrets.set(&openai, KEY).unwrap();
+    secrets.set(&anthropic, "sk-ant-real").unwrap();
+
+    let upstream = Url::parse(upstream).unwrap();
+    let state = ProxyState {
+        secrets: Arc::new(secrets),
+        tokens: Arc::new(RwLock::new(tokens)),
+        limiter: Arc::new(limiter),
+        log: Arc::new(CallLog::open(&dir).unwrap()),
+        services: Arc::new(move |id: &str| {
+            builtin(id).map(|s| {
+                if s.id == "openai" {
+                    s.with_upstream(upstream.clone())
+                } else {
+                    s
+                }
+            })
+        }),
+        http: proxy::http_client(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, proxy::router(state)).await.unwrap();
+    });
+    Harness {
+        base: format!("http://{addr}"),
+        openai_token,
+        anthropic_token,
+        gone_token,
+        dir,
+        client: reqwest::Client::new(),
+    }
+}
+
+fn default_limiter() -> RateLimiter {
+    RateLimiter::new(120, 5000)
+}
+
+async fn error_of(resp: reqwest::Response) -> (u16, String) {
+    let status = resp.status().as_u16();
+    (status, resp.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn forwards_with_real_key() {
+    let up = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-real"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-upstream", "yes")
+                .set_body_string("{\"ok\":true}"),
+        )
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .post(format!("{}/openai/v1/chat/completions", h.base))
+        .bearer_auth(&h.openai_token)
+        .body("{\"model\":\"x\"}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-upstream"], "yes");
+    assert_eq!(resp.text().await.unwrap(), "{\"ok\":true}");
+
+    let reqs = up.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, b"{\"model\":\"x\"}");
+    // 가짜 토큰은 업스트림으로 가지 않는다.
+    for (_, v) in reqs[0].headers.iter() {
+        assert!(!v.to_str().unwrap_or("").contains("aw_ph_"));
+    }
+}
+
+#[tokio::test]
+async fn query_string_is_forwarded() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(wiremock::matchers::query_param("a", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("q"))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models?a=1", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "q");
+}
+
+#[tokio::test]
+async fn unknown_service_404() {
+    let h = start("http://127.0.0.1:9/", default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/nope/v1/x", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        error_of(resp).await,
+        (404, r#"{"error":"apiward: 알 수 없는 서비스"}"#.to_string())
+    );
+}
+
+#[tokio::test]
+async fn unknown_token_401() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth("aw_ph_00000000000000000000000000000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        error_of(resp).await,
+        (
+            401,
+            r#"{"error":"apiward: 등록되지 않은 토큰"}"#.to_string()
+        )
+    );
+    // 토큰이 아예 없어도 401
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn token_for_other_service_403() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.anthropic_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        error_of(resp).await,
+        (
+            403,
+            r#"{"error":"apiward: 이 토큰은 다른 서비스용입니다"}"#.to_string()
+        )
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rate_limit_429() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), RateLimiter::new(1, 10)).await;
+    let call = || {
+        h.client
+            .get(format!("{}/openai/v1/models", h.base))
+            .bearer_auth(&h.openai_token)
+            .send()
+    };
+    assert_eq!(call().await.unwrap().status(), 200);
+    assert_eq!(
+        error_of(call().await.unwrap()).await,
+        (429, r#"{"error":"apiward: 호출 한도 초과"}"#.to_string())
+    );
+    assert_eq!(up.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn missing_secret_502() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.gone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        error_of(resp).await,
+        (
+            502,
+            r#"{"error":"apiward: 키가 저장소에 없습니다"}"#.to_string()
+        )
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forces_identity_encoding_upstream() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header("accept-encoding", "identity"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .header("accept-encoding", "gzip, br")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let reqs = up.received_requests().await.unwrap();
+    let values: Vec<_> = reqs[0].headers.get_all("accept-encoding").iter().collect();
+    assert_eq!(values, ["identity"]);
+    // 본문 없는 GET은 chunked 본문 없이 보낸다.
+    assert!(reqs[0].headers.get("transfer-encoding").is_none());
+    assert!(reqs[0].body.is_empty());
+}
+
+#[tokio::test]
+async fn strips_hop_by_hop_and_host_headers() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    h.client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .header("connection", "x-drop-me")
+        .header("x-drop-me", "1")
+        .header("proxy-authorization", "Basic abc")
+        .header("x-keep", "1")
+        .send()
+        .await
+        .unwrap();
+    let reqs = up.received_requests().await.unwrap();
+    let hd = &reqs[0].headers;
+    assert!(hd.get("x-drop-me").is_none());
+    assert!(hd.get("proxy-authorization").is_none());
+    assert_eq!(hd["x-keep"], "1");
+    // Host는 업스트림 주소여야 한다 (프록시 주소가 아님)
+    let up_host = Url::parse(&up.uri()).unwrap();
+    let expected = format!(
+        "{}:{}",
+        up_host.host_str().unwrap(),
+        up_host.port().unwrap()
+    );
+    assert_eq!(hd["host"], expected.as_str());
+}
+
+#[tokio::test]
+async fn does_not_follow_redirects() {
+    let up = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/steal", other.uri())),
+        )
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 302);
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejects_bad_path_without_forwarding() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/a%2fb", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upstream_connect_error_502_without_details() {
+    // 닫힌 포트: 연결 실패
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let up = format!("http://127.0.0.1:{port}/");
+    let h = start(&up, default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models?secret=q", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = error_of(resp).await;
+    assert_eq!(status, 502);
+    assert_eq!(body, r#"{"error":"apiward: 업스트림 연결 실패"}"#);
+    assert!(!body.contains(KEY) && !body.contains("127.0.0.1"));
+
+    // reqwest 에러 문구에는 URL만 있고 헤더(키)는 없다는 가정을 고정한다.
+    let err = proxy::http_client()
+        .get(format!("{up}v1/models"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(KEY), "{shown}");
+}
+
+#[tokio::test]
+async fn sse_chunks_arrive_before_upstream_finishes() {
+    use axum::body::Body;
+    use axum::routing::post;
+    use futures_util::stream;
+
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let s = stream::unfold(0u8, |n| async move {
+                match n {
+                    0 => Some((Ok::<_, std::io::Error>("data: one\n\n"), 1)),
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Some((Ok("data: two\n\n"), 2))
+                    }
+                    _ => None,
+                }
+            });
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let h = start(&format!("http://{addr}/"), default_limiter()).await;
+    let t0 = Instant::now();
+    let mut resp = h
+        .client
+        .post(format!("{}/openai/v1/chat/completions", h.base))
+        .bearer_auth(&h.openai_token)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let first = tokio::time::timeout(Duration::from_millis(500), resp.chunk())
+        .await
+        .expect("첫 chunk가 500ms 안에 와야 함")
+        .unwrap()
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert_eq!(&first[..], b"data: one\n\n");
+    let mut rest = Vec::new();
+    while let Some(c) = resp.chunk().await.unwrap() {
+        rest.extend_from_slice(&c);
+    }
+    assert_eq!(rest, b"data: two\n\n");
+    assert!(t0.elapsed() >= Duration::from_millis(1500));
+}
+
+#[tokio::test]
+async fn redacts_key_in_response_body() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("bad key sk-real... (sk-real)"))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains("sk-real"), "{body}");
+    assert_eq!(body, "bad key [apiward:redacted]... ([apiward:redacted])");
+}
+
+#[tokio::test]
+async fn records_call_without_body_or_headers() {
+    let up = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_string("RESPONSE-BODY-abc"))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .post(format!(
+            "{}/openai/v1/chat/completions?q=QUERY-SECRET",
+            h.base
+        ))
+        .bearer_auth(&h.openai_token)
+        .header("x-custom", "HEADER-VALUE-xyz")
+        .body("REQUEST-BODY-xyz")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    resp.text().await.unwrap();
+
+    let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    for forbidden in [
+        KEY,
+        "REQUEST-BODY-xyz",
+        "RESPONSE-BODY-abc",
+        "HEADER-VALUE-xyz",
+        "QUERY-SECRET",
+        h.openai_token.as_str(),
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden} in {text}");
+    }
+    let rec: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(rec["key"], "openai/prod");
+    assert_eq!(rec["method"], "POST");
+    assert_eq!(rec["path"], "/v1/chat/completions");
+    assert_eq!(rec["status"], 201);
+    assert_eq!(rec["project"], "/p");
+}
