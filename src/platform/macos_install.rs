@@ -37,6 +37,8 @@ pub const INSTALL: &str = "/usr/bin/install";
 /// How long `aw install` waits for the daemon socket.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval between socket checks while waiting.
+/// How long install waits for launchd to finish removing the old daemon.
+pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SOCKET_POLL: Duration = Duration::from_millis(100);
 
 const ROOT: u32 = 0;
@@ -66,6 +68,11 @@ pub enum InstallError {
         timeout.as_secs()
     )]
     SocketTimeout { path: PathBuf, timeout: Duration },
+    #[error(
+        "the old daemon did not stop within {} seconds (`{check}` still succeeds); run sudo aw install again",
+        timeout.as_secs()
+    )]
+    UnloadTimeout { check: Cmd, timeout: Duration },
 }
 
 /// An external command.
@@ -145,6 +152,8 @@ pub enum Step {
     Remove(PathBuf),
     /// Wait until something accepts connections on the socket.
     WaitForSocket { path: PathBuf, timeout: Duration },
+    /// Run `check` (output discarded) until it exits non-zero.
+    WaitUntilFails { check: Cmd, timeout: Duration },
 }
 
 /// What to do about the `_apiward` account.
@@ -298,12 +307,21 @@ fn dscl_create(record: &str, attr: Option<(&str, &str)>) -> Step {
     Step::Run(Cmd::new(DSCL, &args))
 }
 
-fn bootout_if_loaded() -> Step {
+/// `launchctl bootout` returns before launchd has finished removing the
+/// service, and a `bootstrap` in that window fails with "5: Input/output
+/// error". So wait until `launchctl print` no longer finds it.
+fn bootout_if_loaded() -> [Step; 2] {
     let target = format!("system/{LABEL}");
-    Step::RunIf {
-        check: Cmd::new(LAUNCHCTL, &["print", &target]),
-        then: Cmd::new(LAUNCHCTL, &["bootout", &target]),
-    }
+    [
+        Step::RunIf {
+            check: Cmd::new(LAUNCHCTL, &["print", &target]),
+            then: Cmd::new(LAUNCHCTL, &["bootout", &target]),
+        },
+        Step::WaitUntilFails {
+            check: Cmd::new(LAUNCHCTL, &["print", &target]),
+            timeout: UNLOAD_TIMEOUT,
+        },
+    ]
 }
 
 fn link_step() -> (PathBuf, PathBuf) {
@@ -420,7 +438,7 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         owner: ROOT,
         group: WHEEL,
     });
-    steps.push(bootout_if_loaded());
+    steps.extend(bootout_if_loaded());
     steps.push(Step::Run(Cmd::new(
         LAUNCHCTL,
         &["bootstrap", "system", PLIST_PATH],
@@ -436,14 +454,14 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
 pub fn uninstall_steps(purge: bool) -> Vec<Step> {
     let paths = system_paths();
     let (link, target) = link_step();
-    let mut steps = vec![
-        bootout_if_loaded(),
+    let mut steps = Vec::from(bootout_if_loaded());
+    steps.extend([
         Step::Remove(PLIST_PATH.into()),
         Step::RemoveSymlink { path: link, target },
         Step::Remove(BINARY_DIR.into()),
         // A stale socket would make the CLI say "not running" instead of "not installed".
         Step::Remove(paths.socket()),
-    ];
+    ]);
     if purge {
         steps.push(Step::Remove(paths.data_dir));
         steps.push(Step::Remove(paths.run_dir));
@@ -580,6 +598,26 @@ pub fn execute(steps: &[Step], runner: &mut impl Runner) -> Result<(), InstallEr
                     if waited >= *timeout {
                         return Err(InstallError::SocketTimeout {
                             path: path.clone(),
+                            timeout: *timeout,
+                        });
+                    }
+                    runner.sleep(SOCKET_POLL);
+                    waited += SOCKET_POLL;
+                }
+            }
+            Step::WaitUntilFails { check, timeout } => {
+                let mut waited = Duration::ZERO;
+                loop {
+                    let still = runner.run(check, true).map_err(|source| InstallError::Io {
+                        what: format!("cannot run `{check}`"),
+                        source,
+                    })?;
+                    if !still {
+                        break;
+                    }
+                    if waited >= *timeout {
+                        return Err(InstallError::UnloadTimeout {
+                            check: check.clone(),
                             timeout: *timeout,
                         });
                     }
@@ -891,6 +929,10 @@ mod tests {
                 check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
                 then: Cmd::new(LAUNCHCTL, &["bootout", "system/dev.apiward.daemon"]),
             },
+            Step::WaitUntilFails {
+                check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
+                timeout: Duration::from_secs(10),
+            },
             run(LAUNCHCTL, &["bootstrap", "system", PLIST_PATH]),
             Step::WaitForSocket {
                 path: paths.socket(),
@@ -1044,6 +1086,10 @@ mod tests {
                 check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
                 then: Cmd::new(LAUNCHCTL, &["bootout", "system/dev.apiward.daemon"]),
             },
+            Step::WaitUntilFails {
+                check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
+                timeout: Duration::from_secs(10),
+            },
             Step::Remove(p(PLIST_PATH)),
             Step::RemoveSymlink {
                 path: p("/usr/local/bin/aw"),
@@ -1081,12 +1127,21 @@ mod tests {
         links: HashMap<PathBuf, Option<PathBuf>>,
         ready_after: Option<usize>,
         polls: usize,
+        /// Commands that exit 0 this many more times, then fail.
+        ok_times: HashMap<String, usize>,
     }
 
     impl Runner for FakeRunner {
         fn run(&mut self, cmd: &Cmd, quiet: bool) -> io::Result<bool> {
             self.log
                 .push(format!("run{} {cmd}", if quiet { "(quiet)" } else { "" }));
+            if let Some(left) = self.ok_times.get_mut(&cmd.to_string()) {
+                if *left == 0 {
+                    return Ok(false);
+                }
+                *left -= 1;
+                return Ok(true);
+            }
             Ok(!self.fail.contains(&cmd.to_string()))
         }
         fn ensure_dir(
@@ -1200,6 +1255,45 @@ mod tests {
                 "sleep 100ms",
             ]
         );
+    }
+
+    #[test]
+    fn execute_waits_until_command_fails() {
+        let print = "/bin/launchctl print system/dev.apiward.daemon";
+        let mut r = FakeRunner {
+            ok_times: HashMap::from([(print.to_string(), 2)]),
+            ..Default::default()
+        };
+        let steps = vec![Step::WaitUntilFails {
+            check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
+            timeout: Duration::from_secs(10),
+        }];
+        execute(&steps, &mut r).unwrap();
+        assert_eq!(
+            r.log,
+            vec![
+                format!("run(quiet) {print}"),
+                "sleep 100ms".into(),
+                format!("run(quiet) {print}"),
+                "sleep 100ms".into(),
+                format!("run(quiet) {print}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn execute_wait_until_fails_times_out() {
+        let print = "/bin/launchctl print system/dev.apiward.daemon";
+        let mut r = FakeRunner {
+            ok_times: HashMap::from([(print.to_string(), usize::MAX)]),
+            ..Default::default()
+        };
+        let steps = vec![Step::WaitUntilFails {
+            check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
+            timeout: Duration::from_millis(300),
+        }];
+        let err = execute(&steps, &mut r).unwrap_err();
+        assert!(matches!(err, InstallError::UnloadTimeout { .. }), "{err}");
     }
 
     #[test]
