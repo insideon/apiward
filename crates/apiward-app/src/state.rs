@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use apiward_core::model::KeyMeta;
 use apiward_core::paths::write_atomic;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Notice ids already sent, each with the day it was recorded.
@@ -47,10 +48,36 @@ impl State {
         write_atomic(path, &bytes)
     }
 
-    /// Forgets ids recorded more than 40 days ago.
-    pub fn prune(&mut self, today: NaiveDate) {
+    /// Forgets ids recorded more than 40 days ago, except that an expiry id
+    /// is kept while its key still has that expiry date, and a rejected id
+    /// while its key's last check still has that time. Otherwise an expired or
+    /// still-rejected key would notify again every 40 days. Those ids are
+    /// dropped once the key is gone or rotated.
+    pub fn prune(&mut self, today: NaiveDate, keys: &[KeyMeta]) {
         let cutoff = today - Duration::days(40);
-        self.sent.ids.retain(|_, d| *d >= cutoff);
+        self.sent.ids.retain(|id, recorded| {
+            let by_key = |name: &str| keys.iter().find(|k| k.name.to_string() == name);
+            match id.split_once(':') {
+                // expiry:{key}:{expires_at}:{stage}
+                Some(("expiry", rest)) => {
+                    let mut p = rest.splitn(3, ':');
+                    match (p.next(), p.next(), p.next()) {
+                        (Some(key), Some(date), Some(_)) => by_key(key)
+                            .and_then(|k| k.expires_at)
+                            .is_some_and(|e| e.to_string() == date),
+                        _ => *recorded >= cutoff,
+                    }
+                }
+                // rejected:{key}:{last_check.at as RFC 3339}
+                Some(("rejected", rest)) => match rest.split_once(':') {
+                    Some((key, at)) => by_key(key)
+                        .and_then(|k| k.last_check.as_ref())
+                        .is_some_and(|c| c.at.to_rfc3339_opts(SecondsFormat::Secs, true) == at),
+                    None => *recorded >= cutoff,
+                },
+                _ => *recorded >= cutoff,
+            }
+        });
     }
 }
 
@@ -83,7 +110,7 @@ mod tests {
         s.save(&p).unwrap();
         let mut back = State::load(&p);
         assert_eq!(back, s);
-        back.prune(today);
+        back.prune(today, &[]);
         assert!(!back.sent.contains("old"));
         assert!(back.sent.contains("edge") && back.sent.contains("new"));
         use std::os::unix::fs::PermissionsExt;

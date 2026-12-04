@@ -75,6 +75,11 @@ mod tests {
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::write(&p, "{nope").unwrap();
         assert_eq!(Settings::load(&p), Settings::default());
         std::fs::write(&p, r#"{"auto_check":false}"#).unwrap();

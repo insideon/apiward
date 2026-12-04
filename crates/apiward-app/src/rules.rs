@@ -123,10 +123,6 @@ fn expiry_stage(d: i64) -> Option<u8> {
     [0u8, 1, 7, 14].into_iter().find(|s| i64::from(*s) >= d)
 }
 
-fn stage_order(stage: u8) -> u8 {
-    stage // 0, 1, 7, 14 already sort in the wanted order
-}
-
 /// Returns the notices to send and every id to record as sent (including the
 /// ones folded into `More`).
 pub fn due(
@@ -141,7 +137,9 @@ pub fn due(
     let mut limited = Vec::new();
     let mut unusual = Vec::new();
 
-    for k in keys {
+    let mut sorted_keys: Vec<&KeyMeta> = keys.iter().collect();
+    sorted_keys.sort_by_key(|k| k.name.to_string());
+    for k in sorted_keys {
         let name = k.name.to_string();
         if on.rejected
             && k.last_check
@@ -155,15 +153,23 @@ pub fn due(
         {
             let d = (exp - today).num_days();
             if let Some(stage) = expiry_stage(d) {
-                expiry.push(Notice::Expiry {
-                    key: name.clone(),
+                expiry.push((
                     stage,
-                    days_left: d,
-                });
+                    Notice::Expiry {
+                        key: name.clone(),
+                        stage,
+                        days_left: d,
+                    },
+                ));
             }
         }
     }
-    for s in stats {
+    let mut sorted_stats: Vec<&KeyStats> = stats
+        .iter()
+        .filter(|s| keys.iter().any(|k| k.name.to_string() == s.key))
+        .collect();
+    sorted_stats.sort_by(|a, b| a.key.cmp(&b.key));
+    for s in sorted_stats {
         let Some((last, before)) = s.days.split_last() else {
             continue;
         };
@@ -171,10 +177,16 @@ pub fn due(
             continue;
         }
         if on.rate_limit {
-            for p in &last.rate_limited_projects {
+            let mut projects: Vec<&PathBuf> = last
+                .rate_limited_projects
+                .iter()
+                .map(|p| &p.project)
+                .collect();
+            projects.sort();
+            for project in projects {
                 limited.push(Notice::RateLimited {
                     key: s.key.clone(),
-                    project: p.project.clone(),
+                    project: project.clone(),
                 });
             }
         }
@@ -191,20 +203,13 @@ pub fn due(
         }
     }
 
-    rejected.sort_by(|a, b| a.key().cmp(&b.key()));
-    expiry.sort_by_key(|n| match n {
-        Notice::Expiry { key, stage, .. } => (stage_order(*stage), key.clone()),
-        _ => unreachable!(),
-    });
-    limited.sort_by_key(|n| match n {
-        Notice::RateLimited { key, project } => (key.clone(), project.clone()),
-        _ => unreachable!(),
-    });
-    unusual.sort_by(|a, b| a.key().cmp(&b.key()));
+    // Keys and stats were visited in name order, so each kind is already sorted
+    // by key; expiry only needs a stable sort by stage (0, 1, 7, 14).
+    expiry.sort_by_key(|(stage, _)| *stage);
 
     let all: Vec<(Notice, String)> = rejected
         .into_iter()
-        .chain(expiry)
+        .chain(expiry.into_iter().map(|(_, n)| n))
         .chain(limited)
         .chain(unusual)
         .map(|n| {
@@ -404,15 +409,22 @@ mod tests {
     fn rate_limit_per_project_per_day() {
         let st = stats_for("a", 1, 2, &["/p/one", "/p/two"]);
         let mut sent = Sent::default();
-        let (n, ids) = run(&[], std::slice::from_ref(&st), &sent);
+        let (n, ids) = run(&[key("a", None)], std::slice::from_ref(&st), &sent);
         assert_eq!(n.len(), 2);
         record(&mut sent, &ids);
-        assert!(run(&[], &[st], &sent).0.is_empty());
+        assert!(run(&[key("a", None)], &[st], &sent).0.is_empty());
     }
 
     #[test]
     fn unusual_threshold() {
-        let n = |prior, now| run(&[], &[stats_for("a", prior, now, &[])], &Sent::default()).0;
+        let n = |prior, now| {
+            run(
+                &[key("a", None)],
+                &[stats_for("a", prior, now, &[])],
+                &Sent::default(),
+            )
+            .0
+        };
         assert_eq!(
             n(30, 150),
             vec![Notice::Unusual {
@@ -456,7 +468,13 @@ mod tests {
             CheckStatus::Invalid,
         );
         let st = stats_for("a", 1, 2, &["/p"]);
-        let (n, _) = due(&[k], &[st], today(), &Sent::default(), &all_on());
+        let (n, _) = due(
+            &[k, key("a", None)],
+            &[st],
+            today(),
+            &Sent::default(),
+            &all_on(),
+        );
         assert!(matches!(n[0], Notice::Rejected { .. }));
         assert!(matches!(n[1], Notice::Expiry { .. }));
         assert!(matches!(n[2], Notice::RateLimited { .. }));
@@ -470,6 +488,79 @@ mod tests {
             ..Default::default()
         };
         assert!(due(&[k], &[], today(), &Sent::default(), &on).0.is_empty());
+    }
+
+    #[test]
+    fn no_rejected_without_a_check() {
+        let k = key("a", None);
+        assert!(run(&[k], &[], &Sent::default()).0.is_empty());
+    }
+
+    #[test]
+    fn stats_without_today_or_for_removed_keys_are_ignored() {
+        let k = key("a", None);
+        let mut st = stats_for("a", 1, 500, &["/p"]);
+        st.days.last_mut().unwrap().date = today() - Duration::days(1);
+        assert!(
+            run(std::slice::from_ref(&k), &[st], &Sent::default())
+                .0
+                .is_empty()
+        );
+        let other = stats_for("gone", 1, 500, &["/p"]);
+        assert!(run(&[k], &[other], &Sent::default()).0.is_empty());
+    }
+
+    #[test]
+    fn disabled_kind_does_not_use_the_cap() {
+        let mut keys: Vec<KeyMeta> = ["a", "b", "c"]
+            .iter()
+            .map(|l| checked(key(l, None), "2026-12-04T01:00:00Z", CheckStatus::Invalid))
+            .collect();
+        keys.push(key("e", Some(today())));
+        let on = NotifySettings {
+            expiry: false,
+            ..Default::default()
+        };
+        let (n, ids) = due(&keys, &[], today(), &Sent::default(), &on);
+        assert_eq!(n.len(), 3);
+        assert!(n.iter().all(|x| matches!(x, Notice::Rejected { .. })));
+        assert!(!n.iter().any(|x| matches!(x, Notice::More { .. })));
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn expiry_and_rejected_stay_suppressed_after_prune() {
+        use crate::state::State;
+        let long_ago = today() - Duration::days(100);
+        let expired = key("a", Some(today() - Duration::days(3)));
+        let exp_id = "expiry:svc/a:2026-12-01:0".to_string();
+        let rej = checked(key("b", None), "2026-12-04T01:00:00Z", CheckStatus::Invalid);
+        let rej_id = "rejected:svc/b:2026-12-04T01:00:00Z".to_string();
+        let keys = [expired, rej];
+        let mut st = State::default();
+        st.sent.insert(exp_id.clone(), long_ago);
+        st.sent.insert(rej_id.clone(), long_ago);
+        st.sent
+            .insert("ratelimit:svc/a:/p:2026-01-01".into(), long_ago);
+        st.sent.insert("unusual:svc/a:2026-01-01".into(), long_ago);
+        st.sent.insert("weird".into(), long_ago);
+        st.prune(today(), &keys);
+        assert!(st.sent.contains(&exp_id) && st.sent.contains(&rej_id));
+        assert_eq!(st.sent.ids.len(), 2);
+        assert!(run(&keys, &[], &st.sent).0.is_empty());
+    }
+
+    #[test]
+    fn prune_drops_expiry_of_removed_or_changed_keys() {
+        use crate::state::State;
+        let mut st = State::default();
+        st.sent.insert("expiry:svc/a:2026-12-01:0".into(), today());
+        st.sent.insert("expiry:svc/b:2026-12-01:0".into(), today());
+        st.sent
+            .insert("rejected:svc/b:2026-12-04T01:00:00Z".into(), today());
+        // a was rotated (new expiry); b was removed.
+        st.prune(today(), &[key("a", Some(d("2027-01-01")))]);
+        assert!(st.sent.ids.is_empty());
     }
 
     #[test]
