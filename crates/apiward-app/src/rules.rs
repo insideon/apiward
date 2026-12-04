@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use apiward_core::model::{CheckStatus, KeyMeta};
-use apiward_core::stats::KeyStats;
+use apiward_core::stats::{DayStats, KeyStats};
 use chrono::{Duration, NaiveDate, SecondsFormat};
 use serde::Serialize;
 
@@ -123,6 +123,15 @@ fn expiry_stage(d: i64) -> Option<u8> {
     [0u8, 1, 7, 14].into_iter().find(|s| i64::from(*s) >= d)
 }
 
+/// The last day's calls and the daily average of the (up to) 7 days before it,
+/// when the last day counts as unusual: at least 5 times that average and at
+/// least 100 calls.
+pub fn unusual_calls(days: &[DayStats]) -> Option<(u64, u64)> {
+    let (last, before) = days.split_last()?;
+    let avg = before.iter().rev().take(7).map(|d| d.calls).sum::<u64>() / 7;
+    (last.calls >= 100 && last.calls >= avg * 5).then_some((last.calls, avg))
+}
+
 /// Returns the notices to send and every id to record as sent (including the
 /// ones folded into `More`).
 pub fn due(
@@ -170,7 +179,7 @@ pub fn due(
         .collect();
     sorted_stats.sort_by(|a, b| a.key.cmp(&b.key));
     for s in sorted_stats {
-        let Some((last, before)) = s.days.split_last() else {
+        let Some(last) = s.days.last() else {
             continue;
         };
         if last.date != today {
@@ -190,16 +199,14 @@ pub fn due(
                 });
             }
         }
-        if on.unusual {
-            let prior: Vec<_> = before.iter().rev().take(7).collect();
-            let avg = prior.iter().map(|d| d.calls).sum::<u64>() / 7;
-            if last.calls >= 100 && last.calls >= avg * 5 {
-                unusual.push(Notice::Unusual {
-                    key: s.key.clone(),
-                    today: last.calls,
-                    avg,
-                });
-            }
+        if on.unusual
+            && let Some((today, avg)) = unusual_calls(&s.days)
+        {
+            unusual.push(Notice::Unusual {
+                key: s.key.clone(),
+                today,
+                avg,
+            });
         }
     }
 
@@ -233,7 +240,7 @@ pub fn due(
 mod tests {
     use super::*;
     use apiward_core::model::{CheckRecord, KeyName};
-    use apiward_core::stats::{DayStats, ProjectCount};
+    use apiward_core::stats::ProjectCount;
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()

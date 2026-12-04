@@ -28,7 +28,7 @@ pub struct KeyDetail {
 pub const INVALID_RESPONSE: &str = "invalid daemon response";
 
 /// Sends `req` and maps transport errors and `Response::Error` to their message.
-fn request(d: &dyn Daemon, req: &Request) -> Result<Response, String> {
+pub(crate) fn request(d: &dyn Daemon, req: &Request) -> Result<Response, String> {
     match d.call(req) {
         Ok(Response::Error { message }) => Err(message),
         Ok(resp) => Ok(resp),

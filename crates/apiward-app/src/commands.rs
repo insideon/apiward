@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::api::{self, AddInput, KeyDetail, LinkDone, RotateDone};
 use crate::daemon::Daemon;
+use crate::scheduler::Rescan;
 use crate::views::KeyView;
 
 /// Expiry dates are calendar dates the user typed, so "today" is local.
@@ -73,9 +74,12 @@ pub async fn stats(daemon: State<'_, Arc<dyn Daemon>>, days: u32) -> Result<Vec<
     blocking(move || api::stats(d.as_ref(), days)).await
 }
 
+// The arguments are the command's IPC fields.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn add_key(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     service: String,
     label: String,
     secret: Zeroizing<String>,
@@ -96,47 +100,60 @@ pub async fn add_key(
         api::add_key(d.as_ref(), input)
     })
     .await
+    .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
 pub async fn rotate_key(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
     secret: Zeroizing<String>,
     expires_at: Option<NaiveDate>,
 ) -> Result<RotateDone, String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::rotate_key(d.as_ref(), &name, secret, expires_at)).await
+    blocking(move || api::rotate_key(d.as_ref(), &name, secret, expires_at))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
 pub async fn mark_old_key_revoked(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
 ) -> Result<(), String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::mark_old_key_revoked(d.as_ref(), &name)).await
+    blocking(move || api::mark_old_key_revoked(d.as_ref(), &name))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
 pub async fn edit_key(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
     issued_at: Option<NaiveDate>,
     expires_at: ExpiryEdit,
     memo: Option<String>,
 ) -> Result<(), String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::edit_key(d.as_ref(), &name, issued_at, expires_at, memo)).await
+    blocking(move || api::edit_key(d.as_ref(), &name, issued_at, expires_at, memo))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
 pub async fn remove_key(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
 ) -> Result<Vec<PathBuf>, String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::remove_key(d.as_ref(), &name)).await
+    blocking(move || api::remove_key(d.as_ref(), &name))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
@@ -150,10 +167,13 @@ pub async fn clean_env(
 #[tauri::command]
 pub async fn check_keys(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: Option<String>,
 ) -> Result<Vec<(String, CheckRecord)>, String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::check_keys(d.as_ref(), name)).await
+    blocking(move || api::check_keys(d.as_ref(), name))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
@@ -164,21 +184,27 @@ pub async fn link_preview(project: PathBuf, service: String) -> Result<[String; 
 #[tauri::command]
 pub async fn link_project(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
     project: PathBuf,
 ) -> Result<LinkDone, String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::link_project(d.as_ref(), &name, &project)).await
+    blocking(move || api::link_project(d.as_ref(), &name, &project))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 #[tauri::command]
 pub async fn unlink_project(
     daemon: State<'_, Arc<dyn Daemon>>,
+    rescan: State<'_, Rescan>,
     name: String,
     project: PathBuf,
 ) -> Result<bool, String> {
     let d = Arc::clone(&daemon);
-    blocking(move || api::unlink_project(d.as_ref(), &name, &project)).await
+    blocking(move || api::unlink_project(d.as_ref(), &name, &project))
+        .await
+        .inspect(|_| rescan.poke())
 }
 
 /// The native folder picker. It blocks until the user chooses, so it runs on
@@ -212,7 +238,7 @@ pub async fn open_issue_page(app: AppHandle, service: String) -> Result<(), Stri
     .await
 }
 
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     app.path()
         .app_config_dir()
@@ -240,4 +266,15 @@ pub async fn set_settings(
             .map_err(|e| format!("cannot save settings: {e}"))
     })
     .await
+}
+
+/// `None` when apiward is not installed (a development run).
+#[tauri::command]
+pub async fn get_launch_at_login() -> Result<Option<bool>, String> {
+    blocking(|| Ok(crate::login::launch_at_login())).await
+}
+
+#[tauri::command]
+pub async fn set_launch_at_login(on: bool) -> Result<(), String> {
+    blocking(move || crate::login::set_launch_at_login(on)).await
 }

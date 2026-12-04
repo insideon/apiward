@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 zeroize.workspace = true
 

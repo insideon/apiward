@@ -1,0 +1,374 @@
+//! The background check: right after start and every 15 minutes (or at once
+//! when the window changed a key), on a thread of its own, it reads the keys
+//! and stats, runs the daily auto check, sends due notices and refreshes the
+//! menu bar. `tick` is one round and does not depend on Tauri.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
+
+use apiward_core::ipc::{Request, Response};
+use apiward_core::model::KeyMeta;
+use apiward_core::stats::KeyStats;
+use chrono::{DateTime, Duration, Local, Utc};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_notification::NotificationExt;
+
+use crate::api::{self, INVALID_RESPONSE};
+use crate::daemon::Daemon;
+use crate::rules::{self, Notice};
+use crate::settings::Settings;
+use crate::state::State;
+use crate::tray::{self, TraySummary};
+use crate::views;
+
+/// How often the background round runs.
+pub const INTERVAL: StdDuration = StdDuration::from_secs(15 * 60);
+/// Signals arriving within this long after the first are handled together.
+const COALESCE: StdDuration = StdDuration::from_millis(500);
+/// Days of stats: today and the 7 days before it.
+const STATS_DAYS: u32 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickResult {
+    pub summary: TraySummary,
+    /// Notices to show; their ids are already recorded in the state.
+    pub notices: Vec<Notice>,
+    /// False after a daemon error: the state was left as it was and must not
+    /// be written.
+    pub ok: bool,
+}
+
+fn list(d: &dyn Daemon) -> Result<Vec<KeyMeta>, String> {
+    match api::request(d, &Request::List)? {
+        Response::Keys(keys) => Ok(keys),
+        _ => Err(INVALID_RESPONSE.into()),
+    }
+}
+
+/// One round. Any daemon error gives a problem summary, no notices and an
+/// unchanged `state`.
+pub fn tick(
+    d: &dyn Daemon,
+    state: &mut State,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> TickResult {
+    match try_tick(d, state, settings, now) {
+        Ok((next, summary, notices)) => {
+            *state = next;
+            TickResult {
+                summary,
+                notices,
+                ok: true,
+            }
+        }
+        Err(message) => TickResult {
+            summary: tray::summarize_error(&message),
+            notices: Vec::new(),
+            ok: false,
+        },
+    }
+}
+
+fn try_tick(
+    d: &dyn Daemon,
+    state: &State,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> Result<(State, TraySummary, Vec<Notice>), String> {
+    // Expiry dates are calendar dates the user typed, so "today" is local.
+    let today = now.with_timezone(&Local).date_naive();
+    let mut next = state.clone();
+
+    let mut keys = list(d)?;
+    let stats: Vec<KeyStats> = api::stats(d, STATS_DAYS)?;
+
+    let check_due = next
+        .last_auto_check
+        .is_none_or(|at| now - at >= Duration::hours(24));
+    if settings.auto_check && check_due {
+        api::check_keys(d, None)?;
+        next.last_auto_check = Some(now);
+        keys = list(d)?;
+    }
+
+    next.prune(today, &keys);
+    let (notices, ids) = rules::due(&keys, &stats, today, &next.sent, &settings.notify);
+    for id in ids {
+        next.sent.insert(id, today);
+    }
+    // A click on a notice opens the most urgent key it was about. `More` has
+    // no key and leaves the last one in place.
+    if let Some(key) = notices.iter().find_map(Notice::key) {
+        next.last_notice_key = Some((key.to_string(), now));
+    }
+
+    let views: Vec<_> = keys.iter().map(|m| views::key_view(m, today)).collect();
+    Ok((next, tray::summarize(&views, &stats), notices))
+}
+
+/// Shared "already notified" state, loaded once at start. The scheduler and
+/// the window-opening code both change it, so it is only touched under the lock.
+pub struct SharedState(pub Mutex<State>);
+
+/// Asks the scheduler for a round now (after the window changed a key).
+pub struct Rescan(pub Sender<()>);
+
+impl Rescan {
+    pub fn poke(&self) {
+        // The scheduler only stops when the app quits.
+        let _ = self.0.send(());
+    }
+}
+
+pub fn state_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("state.json"))
+}
+
+pub fn save_state(app: &AppHandle, state: &State) {
+    let Some(path) = state_path(app) else {
+        eprintln!("apiward: cannot find the app data folder");
+        return;
+    };
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        eprintln!("apiward: cannot create the app data folder");
+        return;
+    }
+    if let Err(e) = state.save(&path) {
+        eprintln!("apiward: cannot save state.json: {e}");
+    }
+}
+
+/// Starts the scheduler thread.
+pub fn spawn(app: AppHandle, daemon: Arc<dyn Daemon>, rx: Receiver<()>) {
+    let started = std::thread::Builder::new()
+        .name("apiward-scheduler".into())
+        .spawn(move || run(&app, daemon.as_ref(), &rx));
+    if started.is_err() {
+        eprintln!("apiward: cannot start the background check");
+    }
+}
+
+fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
+    loop {
+        run_once(app, daemon);
+        match rx.recv_timeout(INTERVAL) {
+            Ok(()) => {
+                // A burst of changes gives one round.
+                std::thread::sleep(COALESCE);
+                while rx.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // Cannot happen while the app holds the sender; keep the timer.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(INTERVAL),
+        }
+    }
+}
+
+fn run_once(app: &AppHandle, daemon: &dyn Daemon) {
+    let settings = crate::commands::settings_path(app)
+        .map(|p| Settings::load(&p))
+        .unwrap_or_default();
+    let shared = app.state::<SharedState>();
+    let before = lock(&shared.0).clone();
+    let mut after = before.clone();
+    let result = tick(daemon, &mut after, &settings, Utc::now());
+
+    if result.ok {
+        // The window may have taken `last_notice_key` meanwhile; keep that
+        // unless this round set a new one.
+        let mut cur = lock(&shared.0);
+        cur.sent = after.sent;
+        cur.last_auto_check = after.last_auto_check;
+        if after.last_notice_key != before.last_notice_key {
+            cur.last_notice_key = after.last_notice_key;
+        }
+        save_state(app, &cur);
+    }
+
+    for notice in &result.notices {
+        // Title and body only. A failure is not retried: its id is recorded,
+        // so a broken notification centre cannot cause a loop.
+        if app
+            .notification()
+            .builder()
+            .title(notice.title())
+            .body(notice.body())
+            .show()
+            .is_err()
+        {
+            eprintln!("apiward: could not show a notification");
+        }
+    }
+
+    let handle = app.clone();
+    let summary = result.summary;
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = tray::apply(&handle, &summary) {
+            eprintln!("apiward: cannot update the menu bar: {e}");
+        }
+    });
+}
+
+pub fn lock(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::FakeDaemon;
+    use crate::tray::TrayLevel;
+    use crate::views::tests::meta;
+    use apiward_core::client::ClientError;
+    use apiward_core::ipc::Response;
+    use apiward_core::model::CheckStatus;
+    use chrono::Duration;
+    use serde_json::json;
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-04T03:00:00Z".parse().unwrap()
+    }
+
+    fn rejected() -> Response {
+        Response::Keys(vec![meta("stripe/live", None, Some(CheckStatus::Invalid))])
+    }
+
+    #[test]
+    fn tick_sends_and_records() {
+        let fake = FakeDaemon::new(vec![
+            // first tick: auto check is due
+            Ok(rejected()),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Checked(vec![])),
+            Ok(rejected()),
+            // second tick: checked less than 24 h ago
+            Ok(rejected()),
+            Ok(Response::Stats(vec![])),
+        ]);
+        let mut state = State::default();
+        let settings = Settings::default();
+
+        let first = tick(&fake, &mut state, &settings, now());
+        assert!(first.ok);
+        assert_eq!(
+            first.notices,
+            vec![Notice::Rejected {
+                key: "stripe/live".into()
+            }]
+        );
+        assert_eq!(first.summary.level, TrayLevel::Alert);
+        assert_eq!(state.last_auto_check, Some(now()));
+        assert_eq!(
+            state.last_notice_key,
+            Some(("stripe/live".to_string(), now()))
+        );
+        assert_eq!(state.sent.ids.len(), 1);
+
+        let later = now() + Duration::minutes(15);
+        let second = tick(&fake, &mut state, &settings, later);
+        assert!(second.ok);
+        assert!(second.notices.is_empty());
+        assert_eq!(
+            state.last_notice_key,
+            Some(("stripe/live".to_string(), now()))
+        );
+
+        assert_eq!(
+            fake.requests(),
+            vec![
+                json!({"op": "list"}),
+                json!({"op": "stats", "days": 8}),
+                json!({"op": "check", "name": null}),
+                json!({"op": "list"}),
+                json!({"op": "list"}),
+                json!({"op": "stats", "days": 8}),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_check_off_or_recent_is_skipped_and_due_after_a_day() {
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Keys(vec![])),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Keys(vec![])),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Keys(vec![])),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Checked(vec![])),
+            Ok(Response::Keys(vec![])),
+        ]);
+        let off = Settings {
+            auto_check: false,
+            ..Default::default()
+        };
+        let mut state = State::default();
+        assert!(tick(&fake, &mut state, &off, now()).ok);
+        assert_eq!(state.last_auto_check, None);
+
+        let on = Settings::default();
+        state.last_auto_check = Some(now() - Duration::hours(23));
+        assert!(tick(&fake, &mut state, &on, now()).ok);
+        state.last_auto_check = Some(now() - Duration::hours(24));
+        assert!(tick(&fake, &mut state, &on, now()).ok);
+        assert_eq!(state.last_auto_check, Some(now()));
+        assert_eq!(fake.ops().iter().filter(|o| *o == "check").count(), 1);
+    }
+
+    #[test]
+    fn daemon_error_shows_problem_and_keeps_state() {
+        let mut state = State::default();
+        let settings = Settings::default();
+
+        let fake = FakeDaemon::new(vec![Err(ClientError::NotRunning)]);
+        let r = tick(&fake, &mut state, &settings, now());
+        assert!(!r.ok);
+        assert!(r.notices.is_empty());
+        assert_eq!(
+            r.summary.problem.as_deref(),
+            Some("The apiward daemon is not running.")
+        );
+        assert_eq!(state, State::default());
+
+        // A failed auto check does not count as done and records nothing.
+        let fake = FakeDaemon::new(vec![
+            Ok(rejected()),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::error("check failed")),
+        ]);
+        let r = tick(&fake, &mut state, &settings, now());
+        assert!(!r.ok);
+        assert!(r.notices.is_empty());
+        assert_eq!(r.summary.problem.as_deref(), Some("check failed"));
+        assert_eq!(state, State::default());
+    }
+
+    #[test]
+    fn more_does_not_set_the_notice_key_and_prune_runs() {
+        let keys: Vec<_> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|l| meta(&format!("svc/{l}"), None, Some(CheckStatus::Invalid)))
+            .collect();
+        let fake = FakeDaemon::new(vec![Ok(Response::Keys(keys)), Ok(Response::Stats(vec![]))]);
+        let mut state = State::default();
+        // An expiry id of a key that no longer exists is pruned.
+        state
+            .sent
+            .insert("expiry:svc/gone:2026-12-01:0".into(), now().date_naive());
+        let settings = Settings {
+            auto_check: false,
+            ..Default::default()
+        };
+        let r = tick(&fake, &mut state, &settings, now());
+        assert_eq!(r.notices.len(), 3);
+        assert!(matches!(r.notices[2], Notice::More { count: 2 }));
+        assert_eq!(state.last_notice_key, Some(("svc/a".to_string(), now())));
+        assert_eq!(state.sent.ids.len(), 4);
+        assert!(!state.sent.contains("expiry:svc/gone:2026-12-01:0"));
+    }
+}
