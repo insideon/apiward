@@ -89,7 +89,7 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 - Anything that can change your shell setup or `PATH` (for example `~/.zshrc`, an alias, or a folder early in `PATH`), or read your clipboard, can capture a key while you enter it. An AI agent running as you can do both. Type `/usr/local/bin/aw add` in a terminal you trust, and clear the clipboard after pasting (`aw add` clears it if it still holds the key).
 - If your account has passwordless `sudo`, an AI agent running as you can become an administrator too, and apiward can't stop that.
 - An administrator (root) can always read the vault.
-- Until human confirmation is added, an agent running as your user can delete keys or register new ones through the daemon. It still can't read key values.
+- Until human confirmation is added (Plan 5), an agent running as your user can delete keys or register new ones through the daemon. It can also replace a key's value with one it controls, so your linked projects' traffic goes to another account, and clear the reminder to revoke the old key. It still can't read key values.
 
 ## Not implemented yet
 
@@ -100,5 +100,6 @@ apiward supports macOS only for now.
 - Plan 5: security hardening (human confirmation, `lock`/`unlock`)
 - Plan 6: Linux
 - Plan 7: Windows
+- Later: custom services (`service add`/`service edit`), `import`, and recording where a key is used by hand
 
-The daemon can already rotate, edit and remove keys and report usage stats, but there are no `aw` commands for these. They arrive with the GUI, and the `aw` commands will be removed once the GUI covers them.
+The daemon can already rotate, edit and remove keys and report usage stats, but there are no `aw` commands for these. The GUI will cover them, and the `aw` commands will be removed once it does.
