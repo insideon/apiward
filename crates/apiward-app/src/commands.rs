@@ -211,3 +211,33 @@ pub async fn open_issue_page(app: AppHandle, service: String) -> Result<(), Stri
     })
     .await
 }
+
+fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path()
+        .app_config_dir()
+        .map(|d| d.join("settings.json"))
+        .map_err(|e| format!("cannot find the settings folder: {e}"))
+}
+
+#[tauri::command]
+pub async fn get_settings(app: AppHandle) -> Result<crate::settings::Settings, String> {
+    blocking(move || Ok(crate::settings::Settings::load(&settings_path(&app)?))).await
+}
+
+#[tauri::command]
+pub async fn set_settings(
+    app: AppHandle,
+    settings: crate::settings::Settings,
+) -> Result<(), String> {
+    blocking(move || {
+        let path = settings_path(&app)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot save settings: {e}"))?;
+        }
+        settings
+            .save(&path)
+            .map_err(|e| format!("cannot save settings: {e}"))
+    })
+    .await
+}

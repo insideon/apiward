@@ -9,6 +9,9 @@ compile_error!("release builds of apiward-app must enable the custom-protocol fe
 pub mod api;
 pub mod commands;
 pub mod daemon;
+pub mod rules;
+pub mod settings;
+pub mod state;
 pub mod views;
 
 use std::sync::Arc;
@@ -80,6 +83,8 @@ pub fn run() {
             commands::unlink_project,
             commands::pick_project_folder,
             commands::open_issue_page,
+            commands::get_settings,
+            commands::set_settings,
         ])
         .setup(|app| {
             // Menu bar only: no Dock icon.
