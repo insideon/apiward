@@ -12,6 +12,8 @@ use crate::{paths, platform};
 pub enum ClientError {
     NotInstalled,
     NotRunning,
+    /// The socket is not owned by `_apiward`; nothing was sent.
+    WrongPeer,
     /// The daemon refused this OS user.
     NotAllowed(String),
     /// Any other error the daemon reported.
@@ -24,6 +26,9 @@ impl fmt::Display for ClientError {
         match self {
             ClientError::NotInstalled => f.write_str("apiward is not installed."),
             ClientError::NotRunning => f.write_str("The apiward daemon is not running."),
+            ClientError::WrongPeer => f.write_str(
+                "Refusing to talk to the apiward socket: it is not owned by _apiward. Something may be impersonating apiward.",
+            ),
             ClientError::NotAllowed(m) | ClientError::Daemon(m) | ClientError::Io(m) => {
                 f.write_str(m)
             }
@@ -79,7 +84,7 @@ pub fn call_at(
 ) -> Result<Response, ClientError> {
     match ipc::send_checked(socket, expected_uid, req) {
         Ok(Response::Error { message }) => {
-            if message.starts_with("this user is not allowed to use apiward") {
+            if message.starts_with(ipc::NOT_ALLOWED) {
                 Err(ClientError::NotAllowed(message))
             } else {
                 Err(ClientError::Daemon(message))
@@ -90,6 +95,7 @@ pub fn call_at(
             match unreachable_means_not_installed(e, plist_installed()) {
                 IpcError::NotInstalled => ClientError::NotInstalled,
                 IpcError::DaemonNotRunning => ClientError::NotRunning,
+                IpcError::WrongPeer => ClientError::WrongPeer,
                 e => ClientError::Io(e.to_string()),
             },
         ),
@@ -158,5 +164,39 @@ mod tests {
         assert!(matches!(e, IpcError::DaemonNotRunning), "{e:?}");
         let e = unreachable_means_not_installed(IpcError::WrongPeer, false);
         assert!(matches!(e, IpcError::WrongPeer), "{e:?}");
+    }
+
+    #[test]
+    fn wrong_peer_and_transport_errors_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("w.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&s).unwrap();
+        let wrong = Some(crate::platform::current_uid() + 1000);
+        let e = call_at(&s, wrong, &Request::List).unwrap_err();
+        assert!(matches!(e, ClientError::WrongPeer), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "Refusing to talk to the apiward socket: it is not owned by _apiward. Something may be impersonating apiward."
+        );
+        drop(listener);
+
+        // Garbage reply -> Protocol -> Io.
+        let s2 = dir.path().join("p.sock");
+        let l = std::os::unix::net::UnixListener::bind(&s2).unwrap();
+        let t = std::thread::spawn(move || {
+            let (st, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&st).read_line(&mut line).unwrap();
+            writeln!(&st, "not json").unwrap();
+        });
+        let uid = Some(crate::platform::current_uid());
+        let e = call_at(&s2, uid, &Request::List).unwrap_err();
+        t.join().unwrap();
+        assert!(
+            matches!(&e, ClientError::Io(m) if m == "invalid daemon response"),
+            "{e:?}"
+        );
+
+        assert_eq!(ipc::NOT_ALLOWED, "this user is not allowed to use apiward");
     }
 }

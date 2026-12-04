@@ -222,6 +222,9 @@ impl Response {
     }
 }
 
+/// What the daemon answers to an OS user that is not allowed to use apiward.
+pub const NOT_ALLOWED: &str = "this user is not allowed to use apiward";
+
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
     #[error(

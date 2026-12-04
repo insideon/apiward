@@ -26,7 +26,7 @@ pub enum ConfigError {
 }
 
 /// Error for a uid not in `allowed_uids` (management socket and proxy).
-pub const NOT_ALLOWED: &str = "this user is not allowed to use apiward";
+pub use apiward_core::ipc::NOT_ALLOWED;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
