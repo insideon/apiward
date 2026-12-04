@@ -830,6 +830,10 @@ async fn tokens_of_owners_no_longer_allowed_are_refused() {
         body,
         r#"{"error":"apiward: this user is not allowed to use apiward"}"#
     );
+    // The refusal is logged under the removed owner.
+    let text = std::fs::read_to_string(dir.join("calls.jsonl")).unwrap();
+    assert!(text.contains(&format!("\"owner\":{removed}")), "{text}");
+    assert!(text.contains("\"status\":403"), "{text}");
     // Refused before the key was read or anything was sent upstream.
     assert_eq!(gets.load(Ordering::SeqCst), 0);
     assert!(up.received_requests().await.unwrap().is_empty());
@@ -837,4 +841,116 @@ async fn tokens_of_owners_no_longer_allowed_are_refused() {
     // An allowed owner's token still works.
     assert_eq!(get(mine).await.unwrap().status(), 200);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn logged(h: &Harness) -> Vec<serde_json::Value> {
+    match std::fs::read_to_string(h.dir.join("calls.jsonl")) {
+        Ok(text) => text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_requests_are_logged() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), RateLimiter::new(1, 10)).await;
+    for _ in 0..2 {
+        h.client
+            .get(format!("{}/openai/v1/models?q=QUERY-SECRET", h.base))
+            .bearer_auth(&h.openai_token)
+            .send()
+            .await
+            .unwrap();
+    }
+    let recs = logged(&h);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    assert_eq!(recs[0]["status"], 200);
+    assert_eq!(recs[1]["status"], 429);
+    assert_eq!(recs[1]["key"], "openai/prod");
+    assert_eq!(recs[1]["method"], "GET");
+    assert_eq!(recs[1]["path"], "/v1/models");
+    assert_eq!(recs[1]["project"], "/p");
+    assert_eq!(recs[1]["owner"], apiward::platform::current_uid());
+    let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
+    assert!(!text.contains("QUERY-SECRET"), "{text}");
+    assert!(!text.contains(h.openai_token.as_str()), "{text}");
+}
+
+#[tokio::test]
+async fn wrong_service_token_is_logged() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.anthropic_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let recs = logged(&h);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["status"], 403);
+    assert_eq!(recs[0]["key"], "anthropic/x");
+    assert_eq!(recs[0]["path"], "/v1/models");
+}
+
+#[tokio::test]
+async fn bad_path_is_logged() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/a%2fb?q=QUERY-SECRET", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let recs = logged(&h);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["status"], 400);
+    assert_eq!(recs[0]["key"], "openai/prod");
+    let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
+    assert!(!text.contains("QUERY-SECRET"), "{text}");
+}
+
+#[tokio::test]
+async fn missing_secret_is_logged() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.gone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let recs = logged(&h);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["status"], 502);
+    assert_eq!(recs[0]["key"], "openai/gone");
+}
+
+#[tokio::test]
+async fn unregistered_token_is_not_logged() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth("aw_ph_00000000000000000000000000000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert!(logged(&h).is_empty());
 }

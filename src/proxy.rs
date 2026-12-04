@@ -153,14 +153,34 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         return error(StatusCode::UNAUTHORIZED, "unregistered token");
     };
 
+    // Builds the call-log record for this request, forwarded or refused.
+    // Query strings can contain secrets, so only the path is recorded.
+    let method = req.method().to_string();
+    let record = |status: StatusCode, at: chrono::DateTime<Utc>, elapsed_ms: u64| CallRecord {
+        at,
+        owner: binding.owner,
+        token: binding.token.clone(),
+        key: binding.key.to_string(),
+        project: binding.project.clone(),
+        method: method.clone(),
+        path: rest.clone(),
+        status: status.as_u16(),
+        elapsed_ms,
+    };
+    // Refusals after the token is known are logged too (write failures are ignored).
+    let refuse = |status: StatusCode, message: &str| {
+        let _ = st.log.append(&record(status, Utc::now(), 0));
+        error(status, message)
+    };
+
     // 2b. Owner still allowed: removing a uid from allowed_uids also stops its tokens.
     if !st.allowed_uids.contains(&binding.owner) {
-        return error(StatusCode::FORBIDDEN, NOT_ALLOWED);
+        return refuse(StatusCode::FORBIDDEN, NOT_ALLOWED);
     }
 
     // 3. Service match
     if binding.key.service != svc.id {
-        return error(
+        return refuse(
             StatusCode::FORBIDDEN,
             "this token belongs to a different service",
         );
@@ -168,12 +188,12 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
 
     // 4. Rate limit (valid tokens only)
     if !st.limiter.check(&binding.token, Utc::now()) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
 
     // 5. Path check: done before fetching the key.
     let Ok(url) = svc.upstream_url(&rest, req.uri().query()) else {
-        return error(StatusCode::BAD_REQUEST, "path not allowed");
+        return refuse(StatusCode::BAD_REQUEST, "path not allowed");
     };
 
     // 6. Real key (on a blocking thread, since vault I/O can block)
@@ -183,7 +203,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     let name = binding.key.clone();
     let key = match tokio::task::spawn_blocking(move || secrets.get(owner, &name)).await {
         Ok(Ok(Some(k))) => k,
-        _ => return error(StatusCode::BAD_GATEWAY, "key not found in store"),
+        _ => return refuse(StatusCode::BAD_GATEWAY, "key not found in store"),
     };
 
     // 7. Forward
@@ -217,23 +237,12 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     let result = upstream_req.send().await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
-    let record = |status: u16| CallRecord {
-        at,
-        owner: binding.owner,
-        token: binding.token.clone(),
-        key: binding.key.to_string(),
-        project: binding.project.clone(),
-        method: parts.method.to_string(),
-        // Query strings can contain secrets, so they are not recorded.
-        path: rest.clone(),
-        status,
-        elapsed_ms,
-    };
-
     let upstream = match result {
         Ok(r) => r,
         Err(_) => {
-            let _ = st.log.append(&record(StatusCode::BAD_GATEWAY.as_u16()));
+            let _ = st
+                .log
+                .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms));
             return error(StatusCode::BAD_GATEWAY, "upstream connection failed");
         }
     };
@@ -246,7 +255,9 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         .iter()
         .any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"));
     if compressed {
-        let _ = st.log.append(&record(StatusCode::BAD_GATEWAY.as_u16()));
+        let _ = st
+            .log
+            .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms));
         return error(
             StatusCode::BAD_GATEWAY,
             "compressed responses are not supported",
@@ -254,7 +265,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     }
 
     // 8. Call history: recorded when the response headers arrive.
-    let _ = st.log.append(&record(status.as_u16()));
+    let _ = st.log.append(&record(status, at, elapsed_ms));
 
     // 9. Response: status unchanged, header values holding the key redacted, body redacted and streamed.
     let mut resp_headers = upstream.headers().clone();
