@@ -95,7 +95,10 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 
 apiward supports macOS only for now.
 
-- Plan 3: key management (`rotate`, `edit`, `rm`, `usage add`, `import`, `service add`/`service edit` for custom services)
-- Plan 4: security hardening (human confirmation, `lock`/`unlock`, release signing)
-- Plan 5: Linux
-- Plan 6: Windows
+- Plan 4a: macOS GUI app (menu bar, notifications, windows)
+- Plan 4b: signed and notarized installer (needs the Apple Developer account)
+- Plan 5: security hardening (human confirmation, `lock`/`unlock`)
+- Plan 6: Linux
+- Plan 7: Windows
+
+The daemon can already rotate, edit and remove keys and report usage stats, but there are no `aw` commands for these. They arrive with the GUI, and the `aw` commands will be removed once the GUI covers them.
