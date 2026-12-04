@@ -22,7 +22,9 @@ fn cli_reports_daemon_not_running() {
             .args(&args)
             .assert()
             .code(1)
-            .stderr(predicates::str::contains("aw daemon is not running"))
+            .stderr(predicates::str::contains(
+                "The apiward daemon is not running",
+            ))
             .stderr(predicates::str::contains(
                 "sudo launchctl kickstart -k system/dev.apiward.daemon",
             ));

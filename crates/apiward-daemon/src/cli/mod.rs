@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::ipc::{self, Request, Response};
-use crate::{paths, platform};
+use crate::{client, paths};
 
 /// Error message shown to the user.
 pub type CliResult<T = ()> = Result<T, String>;
@@ -78,44 +78,14 @@ pub enum Command {
     },
 }
 
-/// Uid the daemon must run as. Debug builds with `APIWARD_TEST_SOCKET` expect the
-/// current user (the test daemon runs as the test process); otherwise `_apiward`,
-/// or `None` when that account does not exist.
-fn expected_daemon_uid() -> Option<u32> {
-    #[cfg(debug_assertions)]
-    if paths::client_socket_override().is_some() {
-        return Some(platform::current_uid());
-    }
-    platform::lookup_uid(platform::service_account())
-        .ok()
-        .flatten()
-}
-
-/// Whether the launchd plist is in place. Debug builds with `APIWARD_TEST_SOCKET`
-/// count as installed (the test daemon is not run by launchd).
-fn plist_installed() -> bool {
-    #[cfg(debug_assertions)]
-    if paths::client_socket_override().is_some() {
-        return true;
-    }
-    std::fs::symlink_metadata(platform::macos::DAEMON_PLIST).is_ok()
-}
-
-/// An unreachable socket without the launchd plist means apiward was
-/// uninstalled, so the kickstart hint would not help.
-pub fn unreachable_means_not_installed(e: ipc::IpcError, plist_installed: bool) -> ipc::IpcError {
-    match e {
-        ipc::IpcError::DaemonNotRunning if !plist_installed => ipc::IpcError::NotInstalled,
-        e => e,
-    }
-}
-
 /// Sends a request to the daemon and turns errors reported by the daemon into `Err`.
 pub fn call(req: &Request) -> CliResult<Response> {
-    match ipc::send_checked(&paths::client_socket(), expected_daemon_uid(), req) {
+    match ipc::send_checked(&paths::client_socket(), client::expected_daemon_uid(), req) {
         Ok(Response::Error { message }) => Err(message),
         Ok(r) => Ok(r),
-        Err(e) => Err(unreachable_means_not_installed(e, plist_installed()).to_string()),
+        Err(e) => {
+            Err(client::unreachable_means_not_installed(e, client::plist_installed()).to_string())
+        }
     }
 }
 
@@ -160,27 +130,5 @@ pub fn main() -> i32 {
             eprintln!("{msg}");
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ipc::IpcError;
-
-    #[test]
-    fn unreachable_socket_without_plist_is_not_installed() {
-        let e = unreachable_means_not_installed(IpcError::DaemonNotRunning, false);
-        assert!(matches!(e, IpcError::NotInstalled), "{e:?}");
-        assert_eq!(
-            e.to_string(),
-            "apiward is not installed. Run `sudo aw install`."
-        );
-        // Plist present: the daemon is installed but not running.
-        let e = unreachable_means_not_installed(IpcError::DaemonNotRunning, true);
-        assert!(matches!(e, IpcError::DaemonNotRunning), "{e:?}");
-        // Other errors pass through.
-        let e = unreachable_means_not_installed(IpcError::WrongPeer, false);
-        assert!(matches!(e, IpcError::WrongPeer), "{e:?}");
     }
 }

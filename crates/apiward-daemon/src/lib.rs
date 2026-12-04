@@ -2,7 +2,7 @@
 //! Shared types come from `apiward_core` and are re-exported here so
 //! `crate::model` and friends keep working.
 
-pub use apiward_core::{clipboard, dotenv, ipc, model, paths, services, stats};
+pub use apiward_core::{client, clipboard, dotenv, ipc, link, model, paths, services, stats};
 
 pub mod calllog;
 pub mod check;

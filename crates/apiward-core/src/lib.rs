@@ -4,9 +4,11 @@
 //! crypto dependencies.
 
 pub mod calllog;
+pub mod client;
 pub mod clipboard;
 pub mod dotenv;
 pub mod ipc;
+pub mod link;
 pub mod model;
 pub mod paths;
 pub mod platform;

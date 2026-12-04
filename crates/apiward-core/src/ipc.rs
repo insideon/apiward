@@ -225,10 +225,10 @@ impl Response {
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
     #[error(
-        "aw daemon is not running. Start it with `sudo launchctl kickstart -k system/dev.apiward.daemon`."
+        "The apiward daemon is not running. Start it with `sudo launchctl kickstart -k system/dev.apiward.daemon`."
     )]
     DaemonNotRunning,
-    #[error("apiward is not installed. Run `sudo aw install`.")]
+    #[error("apiward is not installed. Run `sudo apiward-daemon install`.")]
     NotInstalled,
     #[error("refusing to talk to a socket not owned by _apiward")]
     WrongPeer,
@@ -508,7 +508,7 @@ mod tests {
         assert!(matches!(err, IpcError::NotInstalled), "{err:?}");
         assert_eq!(
             err.to_string(),
-            "apiward is not installed. Run `sudo aw install`."
+            "apiward is not installed. Run `sudo apiward-daemon install`."
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
