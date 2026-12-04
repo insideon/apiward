@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>apiward add key</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#0a5bc4}a:hover{color:#08408a}
+label{font-weight:600}
+</style>
+</helmet>
+<div style="width: 900px; height: 600px; box-sizing: border-box; display: flex; flex-direction: column; font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif; font-size: 13px; color: #1d1d1f; background: #ffffff; border: 1px solid #d2d2d7; border-radius: 10px; overflow: hidden">
+  <div style="height: 38px; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: #ececec; border-bottom: 1px solid #d2d2d7">
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #ff5f57"></span>
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #febc2e"></span>
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #28c840"></span>
+    <span style="flex-grow: 1; text-align: center; font-weight: 600; color: #4a4a4f; margin-right: 60px">apiward</span>
+  </div>
+  <div style="display: flex; flex-grow: 1; min-height: 0">
+    <nav style="width: 190px; background: #f5f5f7; border-right: 1px solid #e0e0e5; padding: 14px 10px; display: flex; flex-direction: column; gap: 4px">
+      <a href="#" style="padding: 7px 10px; border-radius: 6px; color: #1d1d1f; text-decoration: none">Keys</a>
+      <a href="#" style="padding: 7px 10px; border-radius: 6px; color: #1d1d1f; text-decoration: none">Call log</a>
+      <a href="#" style="padding: 7px 10px; border-radius: 6px; color: #1d1d1f; text-decoration: none">Settings</a>
+      <div style="flex-grow: 1"></div>
+      <button type="button" style="height: 32px; border: 0; border-radius: 7px; background: #0a64d8; color: #ffffff; font: inherit; font-weight: 600">+ Add key</button>
+    </nav>
+    <main style="flex-grow: 1; min-width: 0; padding: 20px 28px; display: flex; flex-direction: column; gap: 14px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 700">Add a key</h1>
+      <form style="display: grid; grid-template-columns: 130px 1fr; column-gap: 14px; row-gap: 12px; align-items: center; max-width: 560px">
+        <label for="svc">Service</label>
+        <select id="svc" style="height: 28px; border: 1px solid #d2d2d7; border-radius: 6px; font: inherit; padding: 0 8px; width: 200px"><option>OpenAI</option><option>Anthropic</option><option>GitHub</option><option>Stripe</option><option>Slack</option></select>
+        <label for="lbl">Label</label>
+        <div style="display: flex; align-items: center; gap: 8px"><input id="lbl" value="prod" style="height: 28px; border: 1px solid #d2d2d7; border-radius: 6px; font: inherit; padding: 0 8px; width: 184px"><span style="color: #6e6e73">Saved as openai/prod</span></div>
+        <label for="key">API key</label>
+        <input id="key" type="password" value="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false" style="height: 28px; border: 1px solid #0a64d8; box-shadow: 0 0 0 3px #cfe0f8; border-radius: 6px; font: inherit; padding: 0 8px">
+        <span></span>
+        <p style="margin: -4px 0 0; color: #6e6e73; font-size: 12px">Paste it here. apiward clears it from the clipboard. apiward never asks for a key in a notification or pop-up.</p>
+        <label for="iss">Issued</label>
+        <input id="iss" type="date" value="2026-12-04" style="height: 28px; border: 1px solid #d2d2d7; border-radius: 6px; font: inherit; padding: 0 8px; width: 160px">
+        <label for="exp">Expires <span style="font-weight: 400; color: #6e6e73">(optional)</span></label>
+        <input id="exp" type="date" style="height: 28px; border: 1px solid #d2d2d7; border-radius: 6px; font: inherit; padding: 0 8px; width: 160px">
+        <label for="memo">Memo <span style="font-weight: 400; color: #6e6e73">(optional)</span></label>
+        <textarea id="memo" rows="3" style="border: 1px solid #d2d2d7; border-radius: 6px; font: inherit; padding: 6px 8px; resize: vertical">Production chatbot, shop-api</textarea>
+        <span></span>
+        <div style="display: flex; gap: 8px; justify-content: flex-end">
+          <button type="button" style="height: 30px; padding: 0 14px; border: 1px solid #d2d2d7; border-radius: 6px; background: #ffffff; font: inherit">Cancel</button>
+          <button type="submit" style="height: 30px; padding: 0 16px; border: 0; border-radius: 6px; background: #0a64d8; color: #ffffff; font: inherit; font-weight: 600">Check and save</button>
+        </div>
+      </form>
+      <p style="margin: 0; max-width: 560px; color: #6e6e73; font-size: 12px">apiward sends one request to the service to make sure the key works before saving it. The key stays in apiward; your projects get a placeholder.</p>
+    </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":900,"height":600}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

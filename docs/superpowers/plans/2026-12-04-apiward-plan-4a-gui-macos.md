@@ -504,12 +504,19 @@
 **Files:**
 - Create: `crates/apiward-app/ui/src/{routes.ts, lib/format.ts, components/*.svelte, pages/{Keys.svelte, KeyDetail.svelte, CallLog.svelte, Problem.svelte}}`
 
-**시각 디자인.** 사용자에게 보여 줄 시안이 승인되면 그 시안을 따른다. 승인된 시안이 없으면 아래 기본안으로 만든다.
-- 왼쪽 좁은 사이드바: Keys, Call log, Settings, 그리고 "+ Add key" 버튼.
-- 오른쪽 본문.
-- 글꼴은 시스템 글꼴(`-apple-system`)이고, 색은 OS 라이트/다크(`prefers-color-scheme`)를 따른다.
-- 상태 색: 정상 회색/초록, 주의 주황, 위험 빨강.
-- 창 기본 크기는 900×600, 최소 720×480이다.
+**시각 디자인.** 사용자가 승인한 시안(2026-12-04)을 따른다. 시안은 `docs/superpowers/mockups/4a/`에 있다.
+- `Main.dc.html`: 키 목록
+- `KeyDetail.dc.html`: 키 상세와 옛 키 배너
+- `AddKey.dc.html`: 키 등록
+- `MenuBar.dc.html`: 메뉴 막대, 알림, 아이콘 색
+
+시안의 HTML 구조와 인라인 스타일을 Svelte 컴포넌트와 CSS로 옮긴다. 공통 값은 CSS 변수로 둔다.
+- 시스템 글꼴, 13px
+- 강조색 `#0a64d8`
+- 배지 색: Rejected `#fde8e6`/`#a3241a`, 주의 `#fff1dc`/`#8a4600`, OK `#e6f4ea`/`#1b6b32`, 미확인 `#f0f0f3`/`#4a4a4f`
+- 사이드바 190px `#f5f5f7`
+
+창 크기와 테두리 장식(가짜 신호등 버튼)은 시안 전용이라 옮기지 않는다. 실제 창은 OS가 그린다. 다크 모드(`prefers-color-scheme: dark`)에서는 같은 구성에 어두운 값을 쓴다. 창 기본 크기는 900×600, 최소 720×480이다.
 
 **화면 (스펙 5.4의 1, 2, 6):**
 - **경로:** `#/keys`, `#/keys/{name}`, `#/log`, `#/settings`, `#/add`, `#/keys/{name}/rotate`. 이름 속 `/`는 `encodeURIComponent`로 처리한다.

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>apiward key list</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#0a5bc4}a:hover{color:#08408a}
+th{font-weight:600;text-align:left}
+</style>
+</helmet>
+<div style="width: 900px; height: 600px; box-sizing: border-box; display: flex; flex-direction: column; font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif; font-size: 13px; color: #1d1d1f; background: #ffffff; border: 1px solid #d2d2d7; border-radius: 10px; overflow: hidden">
+  <div style="height: 38px; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: #ececec; border-bottom: 1px solid #d2d2d7">
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #ff5f57"></span>
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #febc2e"></span>
+    <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 6px; background: #28c840"></span>
+    <span style="flex-grow: 1; text-align: center; font-weight: 600; color: #4a4a4f; margin-right: 60px">apiward</span>
+  </div>
+  <div style="display: flex; flex-grow: 1; min-height: 0">
+    <nav style="width: 190px; background: #f5f5f7; border-right: 1px solid #e0e0e5; padding: 14px 10px; display: flex; flex-direction: column; gap: 4px">
+      <a href="#" style="display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 6px; background: #dcdce1; color: #1d1d1f; text-decoration: none; font-weight: 600">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"></circle><path d="M11 12l9-9M17 6l3 3M15 8l2 2"></path></svg>Keys</a>
+      <a href="#" style="display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 6px; color: #1d1d1f; text-decoration: none">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"></path></svg>Call log</a>
+      <a href="#" style="display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 6px; color: #1d1d1f; text-decoration: none">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"></path></svg>Settings</a>
+      <div style="flex-grow: 1"></div>
+      <button type="button" style="height: 32px; border: 0; border-radius: 7px; background: #0a64d8; color: #ffffff; font: inherit; font-weight: 600">+ Add key</button>
+    </nav>
+    <main style="flex-grow: 1; min-width: 0; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px">
+      <div style="display: flex; align-items: center; gap: 12px">
+        <h1 style="margin: 0; font-size: 20px; font-weight: 700; flex-grow: 1">Keys</h1>
+        <label style="display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 1px solid #d2d2d7; border-radius: 7px; color: #6e6e73; width: 200px">
+          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
+          <input type="search" placeholder="Search keys" aria-label="Search keys" style="border: 0; outline: 0; font: inherit; width: 100%; background: transparent">
+        </label>
+      </div>
+      <div style="border: 1px solid #e0e0e5; border-radius: 8px; overflow: hidden">
+        <table style="width: 100%; border-collapse: collapse">
+          <thead style="background: #fafafa; color: #6e6e73; font-size: 12px">
+            <tr><th style="padding: 9px 12px">Name</th><th style="padding: 9px 8px">Status</th><th style="padding: 9px 8px">Expires</th><th style="padding: 9px 8px">Age</th><th style="padding: 9px 8px">Projects</th><th style="padding: 9px 12px">Last check</th></tr>
+          </thead>
+          <tbody>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">stripe/live</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #fde8e6; color: #a3241a; font-weight: 600; font-size: 12px">Rejected</span></td>
+              <td style="padding: 10px 8px; color: #6e6e73">—</td><td style="padding: 10px 8px">8 months</td><td style="padding: 10px 8px">1</td><td style="padding: 10px 12px; color: #6e6e73">today 09:12</td>
+            </tr>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">openai/prod</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #fff1dc; color: #8a4600; font-weight: 600; font-size: 12px">Expires soon</span></td>
+              <td style="padding: 10px 8px">in 7 days</td><td style="padding: 10px 8px">11 months</td><td style="padding: 10px 8px">3</td><td style="padding: 10px 12px; color: #6e6e73">today 09:12</td>
+            </tr>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">github/ci</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #fff1dc; color: #8a4600; font-weight: 600; font-size: 12px">Revoke old key</span></td>
+              <td style="padding: 10px 8px">in 84 days</td><td style="padding: 10px 8px">2 days</td><td style="padding: 10px 8px">2</td><td style="padding: 10px 12px; color: #6e6e73">today 09:12</td>
+            </tr>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">anthropic/dev</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #e6f4ea; color: #1b6b32; font-weight: 600; font-size: 12px">OK</span></td>
+              <td style="padding: 10px 8px; color: #6e6e73">—</td><td style="padding: 10px 8px">3 months</td><td style="padding: 10px 8px">4</td><td style="padding: 10px 12px; color: #6e6e73">today 09:12</td>
+            </tr>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">openai/test</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #e6f4ea; color: #1b6b32; font-weight: 600; font-size: 12px">OK</span></td>
+              <td style="padding: 10px 8px">in 210 days</td><td style="padding: 10px 8px">1 month</td><td style="padding: 10px 8px">1</td><td style="padding: 10px 12px; color: #6e6e73">today 09:12</td>
+            </tr>
+            <tr style="border-top: 1px solid #ececf0">
+              <td style="padding: 10px 12px; font-weight: 600">slack/bot</td>
+              <td style="padding: 10px 8px"><span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: #f0f0f3; color: #4a4a4f; font-weight: 600; font-size: 12px">Not checked</span></td>
+              <td style="padding: 10px 8px; color: #6e6e73">—</td><td style="padding: 10px 8px">5 days</td><td style="padding: 10px 8px">0</td><td style="padding: 10px 12px; color: #6e6e73">never</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin: 0; color: #6e6e73; font-size: 12px">312 calls today · normal. Keys are checked once a day.</p>
+    </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":900,"height":600}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
