@@ -235,6 +235,7 @@ impl Daemon {
             services: self.services.clone(),
             http: http.clone(),
             allowed_uids: self.config.allowed_uids.clone().into(),
+            refused_log: Default::default(),
         };
         let ctx = Arc::new(Ctx {
             paths,

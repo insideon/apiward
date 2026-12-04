@@ -134,6 +134,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         }),
         http: proxy::http_client(),
         allowed_uids: vec![apiward::platform::current_uid()].into(),
+        refused_log: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -746,6 +747,7 @@ async fn owners_are_isolated() {
         services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
         http: proxy::http_client(),
         allowed_uids: vec![owner, owner + 1].into(),
+        refused_log: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -810,6 +812,7 @@ async fn tokens_of_owners_no_longer_allowed_are_refused() {
         services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
         http: proxy::http_client(),
         allowed_uids: vec![me].into(),
+        refused_log: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -979,4 +982,29 @@ async fn unregistered_token_is_not_logged() {
         .unwrap();
     assert_eq!(resp.status(), 401);
     assert!(logged(&h).is_empty());
+}
+
+#[tokio::test]
+async fn refused_logging_is_capped_per_token() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), RateLimiter::new(1, 1000)).await;
+    let mut statuses = Vec::new();
+    for _ in 0..70 {
+        let r = h
+            .client
+            .get(format!("{}/openai/v1/models", h.base))
+            .bearer_auth(&h.openai_token)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(r.status().as_u16());
+    }
+    assert_eq!(statuses[0], 200);
+    assert!(statuses[1..].iter().all(|s| *s == 429), "{statuses:?}");
+    let refused = logged(&h).iter().filter(|r| r["refused"] == true).count();
+    assert_eq!(refused, 60);
 }

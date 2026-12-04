@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,24 +34,69 @@ pub struct LogFilter {
     pub project: Option<PathBuf>,
 }
 
+/// Default size limit of one log file; with two rotated files the log stays under about 30 MB.
+pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
 pub struct CallLog {
     path: PathBuf,
+    max_bytes: u64,
     file: Mutex<File>,
+}
+
+fn open_append(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.append(true).mode(0o600);
+    if create_new {
+        // Never follows a symlink planted at the path.
+        o.create_new(true);
+    } else {
+        o.create(true);
+    }
+    o.open(path)
 }
 
 impl CallLog {
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_limit(dir, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn open_with_limit(dir: &Path, max_bytes: u64) -> io::Result<Self> {
         crate::paths::ensure_dir(dir)?;
         let path = dir.join("calls.jsonl");
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let file = open_append(&path, false)?;
         Ok(Self {
             path,
+            max_bytes,
             file: Mutex::new(file),
         })
+    }
+
+    fn rotated(&self, n: u32) -> PathBuf {
+        let mut s = self.path.clone().into_os_string();
+        s.push(format!(".{n}"));
+        PathBuf::from(s)
+    }
+
+    /// `.2` is dropped, `.1` becomes `.2`, the current file becomes `.1`, and a new file starts.
+    fn rotate(&self, file: &mut File) -> io::Result<()> {
+        let (p1, p2) = (self.rotated(1), self.rotated(2));
+        match std::fs::remove_file(&p2) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::rename(&p1, &p2) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::rename(&self.path, &p1) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        *file = open_append(&self.path, true)?;
+        Ok(())
     }
 
     pub fn append(&self, rec: &CallRecord) -> io::Result<()> {
@@ -60,39 +106,62 @@ impl CallLog {
         let mut line = serde_json::to_string(&rec).map_err(io::Error::other)?;
         line.push('\n');
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let size = file.metadata()?.len();
+        if size > 0 && size + line.len() as u64 > self.max_bytes {
+            self.rotate(&mut file)?;
+        }
         file.write_all(line.as_bytes())
     }
 
+    /// Streams every parsable record, oldest first (`.2`, `.1`, then the current file).
+    /// Malformed lines are skipped; a missing file is empty.
+    fn for_each(&self, mut f: impl FnMut(CallRecord)) -> io::Result<()> {
+        for path in [self.rotated(2), self.rotated(1), self.path.clone()] {
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for line in BufReader::new(file).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(r) = serde_json::from_str::<CallRecord>(&line) {
+                    f(r);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Newest first, at most `limit` records.
     pub fn read(&self, filter: &LogFilter, limit: usize) -> io::Result<Vec<CallRecord>> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        Ok(text
-            .lines()
-            .rev()
-            .filter_map(|l| serde_json::from_str::<CallRecord>(l).ok())
-            .filter(|r| r.owner == filter.owner)
-            .filter(|r| filter.key.as_ref().is_none_or(|k| &r.key == k))
-            .filter(|r| filter.project.as_ref().is_none_or(|p| &r.project == p))
-            .take(limit)
-            .collect())
+        let mut keep: VecDeque<CallRecord> = VecDeque::new();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.for_each(|r| {
+            if r.owner == filter.owner
+                && filter.key.as_ref().is_none_or(|k| &r.key == k)
+                && filter.project.as_ref().is_none_or(|p| &r.project == p)
+            {
+                if keep.len() == limit {
+                    keep.pop_front();
+                }
+                keep.push_back(r);
+            }
+        })?;
+        Ok(keep.into_iter().rev().collect())
     }
 
     /// All of the owner's records at or after `since` (no limit), oldest first.
     /// Malformed lines are skipped, as in `read`.
     pub fn read_since(&self, owner: u32, since: DateTime<Utc>) -> io::Result<Vec<CallRecord>> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<CallRecord>(l).ok())
-            .filter(|r| r.owner == owner && r.at >= since)
-            .collect())
+        let mut out = Vec::new();
+        self.for_each(|r| {
+            if r.owner == owner && r.at >= since {
+                out.push(r);
+            }
+        })?;
+        Ok(out)
     }
 }
 
@@ -303,5 +372,103 @@ mod tests {
 
         std::fs::remove_file(d.join("calls.jsonl")).unwrap();
         assert!(log.read(&filter(501), 10).unwrap().is_empty());
+    }
+
+    fn line_len(r: &CallRecord) -> u64 {
+        let mut r = r.clone();
+        r.token = r.token.chars().take(10).collect();
+        serde_json::to_string(&r).unwrap().len() as u64 + 1
+    }
+
+    fn count_lines(p: &Path) -> usize {
+        std::fs::read_to_string(p).unwrap().lines().count()
+    }
+
+    #[test]
+    fn rotates_when_over_limit() {
+        let d = tmp("rotate");
+        let log = CallLog::open_with_limit(&d, 2000).unwrap();
+        let t = Utc::now();
+        let one = rec(t, "k/a", "/p");
+        for i in 0..40 {
+            log.append(&rec(t + Duration::seconds(i), "k/a", "/p"))
+                .unwrap();
+        }
+        assert!(d.join("calls.jsonl.1").exists());
+        for name in ["calls.jsonl", "calls.jsonl.1", "calls.jsonl.2"] {
+            let p = d.join(name);
+            if p.exists() {
+                assert!(
+                    std::fs::metadata(&p).unwrap().len() <= 2000 + line_len(&one),
+                    "{name}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let got = log.read(&filter(501), 1000).unwrap();
+        assert!(!got.is_empty() && got.len() <= 40);
+        assert!(got.len() < 40, "oldest records should have been dropped");
+        assert!(got.windows(2).all(|w| w[0].at > w[1].at));
+        assert_eq!(got[0].at, t + Duration::seconds(39));
+        let total: usize = ["calls.jsonl", "calls.jsonl.1", "calls.jsonl.2"]
+            .iter()
+            .filter(|n| d.join(n).exists())
+            .map(|n| count_lines(&d.join(n)))
+            .sum();
+        assert_eq!(got.len(), total);
+    }
+
+    #[test]
+    fn read_since_spans_rotated_files() {
+        let d = tmp("since-rot");
+        let log = CallLog::open_with_limit(&d, 2000).unwrap();
+        let t = Utc::now();
+        for i in 0..30 {
+            log.append(&rec(t + Duration::seconds(i), "k/a", "/p"))
+                .unwrap();
+        }
+        assert!(d.join("calls.jsonl.1").exists());
+        let got = log.read_since(501, t - Duration::days(1)).unwrap();
+        let total: usize = ["calls.jsonl", "calls.jsonl.1", "calls.jsonl.2"]
+            .iter()
+            .filter(|n| d.join(n).exists())
+            .map(|n| count_lines(&d.join(n)))
+            .sum();
+        assert_eq!(got.len(), total);
+        assert!(got.len() > count_lines(&d.join("calls.jsonl")));
+        assert!(got.windows(2).all(|w| w[0].at < w[1].at));
+        assert_eq!(got.last().unwrap().at, t + Duration::seconds(29));
+    }
+
+    #[test]
+    fn third_rotation_drops_oldest() {
+        let d = tmp("third");
+        let log = CallLog::open_with_limit(&d, 600).unwrap();
+        let t = Utc::now();
+        // The very first record is marked by its key; keep appending until it is gone.
+        log.append(&rec(t, "first/one", "/p")).unwrap();
+        let mut i = 1;
+        while !d.join("calls.jsonl.2").exists() {
+            log.append(&rec(t + Duration::seconds(i), "k/a", "/p"))
+                .unwrap();
+            i += 1;
+            assert!(i < 200);
+        }
+        let first = std::fs::read_to_string(d.join("calls.jsonl.2")).unwrap();
+        assert!(first.contains("first/one"));
+        // One more rotation: the old `.2` is gone.
+        let before = d.join("calls.jsonl.1");
+        let marker = std::fs::read_to_string(&before).unwrap();
+        while std::fs::read_to_string(d.join("calls.jsonl.2")).unwrap() != marker {
+            log.append(&rec(t + Duration::seconds(i), "k/a", "/p"))
+                .unwrap();
+            i += 1;
+            assert!(i < 400);
+        }
+        let all = log.read(&filter(501), 10_000).unwrap();
+        assert!(all.iter().all(|r| r.key != "first/one"));
     }
 }

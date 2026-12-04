@@ -3,7 +3,8 @@
 //! Order: service lookup -> token lookup -> owner allowed -> service match -> rate limit -> path check -> key fetch -> forward.
 //! Error bodies produced by the proxy never contain a key value or upstream error text.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use axum::Router;
@@ -37,6 +38,26 @@ pub struct ProxyState {
     pub http: reqwest::Client,
     /// `allowed_uids` from config.toml: tokens of any other owner are refused.
     pub allowed_uids: Arc<[u32]>,
+    /// Refused-request log entries written per token in the current UTC minute.
+    pub refused_log: Arc<Mutex<HashMap<String, (i64, u32)>>>,
+}
+
+/// At most this many refusals per token per UTC minute are written to the call log.
+pub const REFUSED_LOG_PER_MIN: u32 = 60;
+
+impl ProxyState {
+    /// True while the token is under its refused-logging budget for this minute.
+    fn refused_log_allowed(&self, token: &str, now: chrono::DateTime<Utc>) -> bool {
+        let minute = now.timestamp().div_euclid(60);
+        let mut map = self.refused_log.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (m, _)| *m == minute);
+        let entry = map.entry(token.to_string()).or_insert((minute, 0));
+        if entry.1 >= REFUSED_LOG_PER_MIN {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
 }
 
 /// HTTP client for the proxy.
@@ -173,7 +194,10 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     // Refusals after the token is known are logged too (write failures are ignored),
     // marked as refused so apiward's own 429 can be told apart from the service's.
     let refuse = |status: StatusCode, message: &str| {
-        let _ = st.log.append(&record(status, Utc::now(), 0, true));
+        let now = Utc::now();
+        if st.refused_log_allowed(&binding.token, now) {
+            let _ = st.log.append(&record(status, now, 0, true));
+        }
         error(status, message)
     };
 
