@@ -19,6 +19,10 @@ pub struct CallRecord {
     pub path: String,
     pub status: u16,
     pub elapsed_ms: u64,
+    /// The proxy refused the request itself (never forwarded). Lines written before
+    /// this field existed read as `false`.
+    #[serde(default)]
+    pub refused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +129,7 @@ mod tests {
             path: "/v1/chat".into(),
             status: 200,
             elapsed_ms: 12,
+            refused: false,
         }
     }
 
@@ -224,6 +229,35 @@ mod tests {
         assert_eq!(got[0].owner, 501);
         std::fs::remove_file(d.join("calls.jsonl")).unwrap();
         assert!(log.read_since(501, t).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refused_roundtrips_and_old_lines_read_as_forwarded() {
+        let d = tmp("refused");
+        let log = CallLog::open(&d).unwrap();
+        let t = Utc::now();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join("calls.jsonl"))
+                .unwrap();
+            // A line written before `refused` existed.
+            writeln!(
+                f,
+                r#"{{"at":"{}","owner":501,"token":"aw_ph_0123","key":"k/a","project":"/p","method":"GET","path":"/x","status":429,"elapsed_ms":0}}"#,
+                t.to_rfc3339()
+            )
+            .unwrap();
+        }
+        let mut refused = rec(t, "k/b", "/p");
+        refused.refused = true;
+        log.append(&refused).unwrap();
+        let got = log.read_since(501, t - Duration::seconds(1)).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(!got[0].refused);
+        assert_eq!(got[0].status, 429);
+        assert!(got[1].refused);
     }
 
     #[test]

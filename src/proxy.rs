@@ -156,20 +156,24 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     // Builds the call-log record for this request, forwarded or refused.
     // Query strings can contain secrets, so only the path is recorded.
     let method = req.method().to_string();
-    let record = |status: StatusCode, at: chrono::DateTime<Utc>, elapsed_ms: u64| CallRecord {
-        at,
-        owner: binding.owner,
-        token: binding.token.clone(),
-        key: binding.key.to_string(),
-        project: binding.project.clone(),
-        method: method.clone(),
-        path: rest.clone(),
-        status: status.as_u16(),
-        elapsed_ms,
+    let record = |status: StatusCode, at: chrono::DateTime<Utc>, elapsed_ms: u64, refused: bool| {
+        CallRecord {
+            at,
+            owner: binding.owner,
+            token: binding.token.clone(),
+            key: binding.key.to_string(),
+            project: binding.project.clone(),
+            method: method.clone(),
+            path: rest.clone(),
+            status: status.as_u16(),
+            elapsed_ms,
+            refused,
+        }
     };
-    // Refusals after the token is known are logged too (write failures are ignored).
+    // Refusals after the token is known are logged too (write failures are ignored),
+    // marked as refused so apiward's own 429 can be told apart from the service's.
     let refuse = |status: StatusCode, message: &str| {
-        let _ = st.log.append(&record(status, Utc::now(), 0));
+        let _ = st.log.append(&record(status, Utc::now(), 0, true));
         error(status, message)
     };
 
@@ -242,7 +246,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
         Err(_) => {
             let _ = st
                 .log
-                .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms));
+                .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms, false));
             return error(StatusCode::BAD_GATEWAY, "upstream connection failed");
         }
     };
@@ -257,7 +261,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     if compressed {
         let _ = st
             .log
-            .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms));
+            .append(&record(StatusCode::BAD_GATEWAY, at, elapsed_ms, false));
         return error(
             StatusCode::BAD_GATEWAY,
             "compressed responses are not supported",
@@ -265,7 +269,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     }
 
     // 8. Call history: recorded when the response headers arrive.
-    let _ = st.log.append(&record(status, at, elapsed_ms));
+    let _ = st.log.append(&record(status, at, elapsed_ms, false));
 
     // 9. Response: status unchanged, header values holding the key redacted, body redacted and streamed.
     let mut resp_headers = upstream.headers().clone();

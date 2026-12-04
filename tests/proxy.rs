@@ -872,7 +872,10 @@ async fn rate_limited_requests_are_logged() {
     let recs = logged(&h);
     assert_eq!(recs.len(), 2, "{recs:?}");
     assert_eq!(recs[0]["status"], 200);
+    assert_eq!(recs[0]["refused"], false);
     assert_eq!(recs[1]["status"], 429);
+    // apiward's own limit, not the service's.
+    assert_eq!(recs[1]["refused"], true);
     assert_eq!(recs[1]["key"], "openai/prod");
     assert_eq!(recs[1]["method"], "GET");
     assert_eq!(recs[1]["path"], "/v1/models");
@@ -881,6 +884,28 @@ async fn rate_limited_requests_are_logged() {
     let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
     assert!(!text.contains("QUERY-SECRET"), "{text}");
     assert!(!text.contains(h.openai_token.as_str()), "{text}");
+}
+
+#[tokio::test]
+async fn upstream_429_is_logged_as_forwarded() {
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&up)
+        .await;
+    let h = start(&up.uri(), default_limiter()).await;
+    let resp = h
+        .client
+        .get(format!("{}/openai/v1/models", h.base))
+        .bearer_auth(&h.openai_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let recs = logged(&h);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["status"], 429);
+    assert_eq!(recs[0]["refused"], false);
 }
 
 #[tokio::test]
@@ -898,6 +923,7 @@ async fn wrong_service_token_is_logged() {
     let recs = logged(&h);
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["status"], 403);
+    assert_eq!(recs[0]["refused"], true);
     assert_eq!(recs[0]["key"], "anthropic/x");
     assert_eq!(recs[0]["path"], "/v1/models");
 }

@@ -67,6 +67,7 @@ mod tests {
             path: "/v1/x".into(),
             status: 200,
             elapsed_ms: 42,
+            refused: false,
         };
         let r = rows(&[c]);
         assert_eq!(r[0].len(), 7);

@@ -16,6 +16,7 @@ use apiward::platform::current_uid;
 use apiward::proxy::ServiceLookup;
 use apiward::secret_store::{MemoryStore, SecretStore};
 use apiward::services::builtin;
+use apiward::stats::ProjectCount;
 use apiward::tokens::TokenStore;
 use chrono::NaiveDate;
 use url::Url;
@@ -749,6 +750,7 @@ async fn log_and_list_are_scoped_to_peer() {
                 path: "/v1/foreign".into(),
                 status: 200,
                 elapsed_ms: 1,
+                refused: false,
             })
             .unwrap();
     })
@@ -1758,21 +1760,30 @@ async fn stats_are_scoped_to_peer() {
     let foreign = mine + 1000;
     let h = start_with(&up.uri(), me(0), |paths, _secrets| {
         let log = CallLog::open(&paths.data_dir).unwrap();
-        let rec = |owner: u32, key: &str, status: u16| CallRecord {
+        let rec = |owner: u32, key: &str, status: u16, refused: bool, project: &str| CallRecord {
             at: chrono::Utc::now(),
             owner,
             token: "aw_ph_abcd".into(),
             key: key.into(),
-            project: "/p".into(),
+            project: project.into(),
             method: "POST".into(),
             path: "/v1/x".into(),
             status,
             elapsed_ms: 1,
+            refused,
         };
-        log.append(&rec(foreign, "openai/mine", 200)).unwrap();
-        log.append(&rec(mine, "openai/mine", 200)).unwrap();
-        log.append(&rec(mine, "openai/mine", 429)).unwrap();
-        log.append(&rec(mine, "openai/gone", 200)).unwrap();
+        log.append(&rec(foreign, "openai/mine", 429, true, "/p/foreign"))
+            .unwrap();
+        log.append(&rec(mine, "openai/mine", 200, false, "/p/a"))
+            .unwrap();
+        log.append(&rec(mine, "openai/mine", 429, true, "/p/b"))
+            .unwrap();
+        log.append(&rec(mine, "openai/mine", 429, true, "/p/a"))
+            .unwrap();
+        log.append(&rec(mine, "openai/mine", 429, false, "/p/a"))
+            .unwrap();
+        log.append(&rec(mine, "openai/gone", 200, false, "/p/a"))
+            .unwrap();
     })
     .await;
     assert_eq!(h.call(add("openai/mine", KEY, true)).await, Response::Ok);
@@ -1788,7 +1799,23 @@ async fn stats_are_scoped_to_peer() {
     let m = &stats[1].days[2];
     // Allow for the date rolling over during the test.
     if m.date == today {
-        assert_eq!((m.calls, m.rate_limited), (2, 1));
+        assert_eq!(
+            (m.calls, m.rate_limited, m.upstream_rate_limited),
+            (4, 2, 1)
+        );
+        assert_eq!(
+            m.rate_limited_projects,
+            [
+                ProjectCount {
+                    project: "/p/a".into(),
+                    count: 1
+                },
+                ProjectCount {
+                    project: "/p/b".into(),
+                    count: 1
+                },
+            ]
+        );
     }
     assert!(stats[0].days.iter().all(|d| d.calls == 0));
     h.stop().await;

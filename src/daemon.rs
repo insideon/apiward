@@ -1061,6 +1061,7 @@ mod tests {
             path: "/v1/models".into(),
             status: 200,
             elapsed_ms: 1,
+            refused: false,
         }
     }
 
