@@ -107,6 +107,22 @@ pub struct LinkDone {
 pub const INVALID_NAME: &str = "invalid name: use letters, digits, - and _";
 pub const UNKNOWN_SERVICE: &str = "unknown service";
 
+/// Project folders come from the window, so they are checked before any
+/// request or file access: absolute, existing, a directory. The canonical path
+/// is what the daemon and `env_path` see.
+fn project_dir(p: &Path) -> Result<PathBuf, String> {
+    if !p.is_absolute() {
+        return Err("project folder must be an absolute path".into());
+    }
+    let dir = p
+        .canonicalize()
+        .map_err(|e| format!("cannot open project folder {}: {e}", p.display()))?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    Ok(dir)
+}
+
 /// The key with surrounding whitespace removed, in a new wiped buffer.
 fn clean_secret(raw: &Zeroizing<String>) -> Result<Zeroizing<String>, String> {
     let trimmed = Zeroizing::new(raw.trim().to_string());
@@ -255,14 +271,14 @@ pub fn clean_env(projects: &[PathBuf], service: &str) -> Vec<(PathBuf, Result<()
     projects
         .iter()
         .map(|project| {
-            let result = match &svc {
-                None => Err(UNKNOWN_SERVICE.to_string()),
-                Some(svc) => {
-                    let env = env_path(project);
+            let result = svc
+                .as_ref()
+                .ok_or_else(|| UNKNOWN_SERVICE.to_string())
+                .and_then(|svc| {
+                    let env = env_path(&project_dir(project)?);
                     dotenv::remove(&env, &[svc.key_env, svc.base_env])
                         .map_err(|e| format!("cannot edit {}: {e}", env.display()))
-                }
-            };
+                });
             (project.clone(), result)
         })
         .collect()
@@ -280,14 +296,16 @@ pub fn check_keys(
 
 /// The two lines a link would write, with the token and port hidden.
 pub fn link_preview(project: &Path, service: &str) -> Result<[String; 2], String> {
+    let project = project_dir(project)?;
     let svc = services::builtin(service).ok_or_else(|| UNKNOWN_SERVICE.to_string())?;
-    Ok(preview_lines(&svc, &host_for(project, None)))
+    Ok(preview_lines(&svc, &host_for(&project, None)))
 }
 
 /// Links the key to `project` and writes its `.env`. If the write fails, a
 /// binding this call created is undone; an existing one is kept. The token
 /// never appears in the result or the error.
 pub fn link_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<LinkDone, String> {
+    let project = &project_dir(project)?;
     let svc = service_of(name)?;
     let req = Request::Link {
         name: name.to_string(),
@@ -323,6 +341,7 @@ pub fn link_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<LinkDo
 /// Unlinks the key from `project` and deletes its two lines from the `.env`.
 /// Returns whether a binding existed.
 pub fn unlink_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<bool, String> {
+    let project = &project_dir(project)?;
     let svc = service_of(name)?;
     let req = Request::Unlink {
         name: name.to_string(),
@@ -333,7 +352,7 @@ pub fn unlink_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<bool
     };
     let env = env_path(project);
     dotenv::remove(&env, &[svc.key_env, svc.base_env])
-        .map_err(|e| format!("cannot edit {}: {e}", env.display()))?;
+        .map_err(|e| format!("unlinked, but cannot edit {}: {e}", env.display()))?;
     Ok(removed)
 }
 
@@ -598,9 +617,10 @@ mod tests {
 
         assert_eq!(done, LinkDone { created: true });
         assert!(!serde_json::to_string(&done).unwrap().contains(TOKEN));
+        let root = dir.path().canonicalize().unwrap();
         assert_eq!(
             fake.requests(),
-            vec![json!({"op": "link", "name": "openai/prod", "project": dir.path()})]
+            vec![json!({"op": "link", "name": "openai/prod", "project": root})]
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".env")).unwrap(),
@@ -625,7 +645,8 @@ mod tests {
 
         let err = link_project(&fake, "openai/prod", dir.path()).unwrap_err();
 
-        let env = dir.path().join(".env");
+        let root = dir.path().canonicalize().unwrap();
+        let env = root.join(".env");
         assert!(
             err.starts_with(&format!("cannot write {}: ", env.display())),
             "{err}"
@@ -634,7 +655,7 @@ mod tests {
         assert_eq!(fake.ops(), ["link", "unlink"]);
         assert_eq!(
             fake.requests()[1],
-            json!({"op": "unlink", "name": "openai/prod", "project": dir.path()})
+            json!({"op": "unlink", "name": "openai/prod", "project": root})
         );
     }
 
@@ -677,7 +698,7 @@ mod tests {
     #[test]
     fn remove_then_clean_env() {
         let dir = tempfile::tempdir().unwrap();
-        let p1 = dir.path().join("p1");
+        let p1 = dir.path().canonicalize().unwrap().join("p1");
         std::fs::create_dir(&p1).unwrap();
         std::fs::write(
             p1.join(".env"),
@@ -700,7 +721,8 @@ mod tests {
         );
 
         // A project without a .env is fine; an unknown service is not.
-        let missing = dir.path().join("p2");
+        let missing = p1.with_file_name("p2");
+        std::fs::create_dir(&missing).unwrap();
         assert_eq!(
             clean_env(std::slice::from_ref(&missing), "openai"),
             vec![(missing.clone(), Ok(()))]
@@ -720,5 +742,84 @@ mod tests {
         assert_eq!(issue_url("unknown"), None);
         assert_eq!(issue_url("https://evil.example/"), None);
         assert_eq!(issue_url(""), None);
+    }
+
+    #[test]
+    fn link_sends_canonical_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Linked {
+                token: TOKEN.into(),
+                created: true,
+                port: 7777,
+            }),
+            Ok(Response::Unlinked(true)),
+        ]);
+
+        link_project(&fake, "openai/prod", &dir.path().join("alias/.")).unwrap();
+        assert!(unlink_project(&fake, "openai/prod", &root.join("alias")).unwrap());
+
+        let reqs = fake.requests();
+        assert_eq!(reqs[0]["project"], json!(real));
+        assert_eq!(reqs[1]["project"], json!(real));
+        assert_eq!(std::fs::read_to_string(real.join(".env")).unwrap(), "");
+    }
+
+    #[test]
+    fn project_paths_must_be_absolute_directories() {
+        let fake = FakeDaemon::new(Vec::new());
+        let rel = Path::new("relative/project");
+        let abs_err = "project folder must be an absolute path";
+        assert_eq!(
+            link_project(&fake, "openai/prod", rel).unwrap_err(),
+            abs_err
+        );
+        assert_eq!(
+            unlink_project(&fake, "openai/prod", rel).unwrap_err(),
+            abs_err
+        );
+        assert_eq!(link_preview(rel, "openai").unwrap_err(), abs_err);
+        assert_eq!(
+            clean_env(&[rel.to_path_buf()], "openai"),
+            vec![(rel.to_path_buf(), Err(abs_err.to_string()))]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let err = link_project(&fake, "openai/prod", &gone).unwrap_err();
+        assert!(
+            err.starts_with(&format!("cannot open project folder {}: ", gone.display())),
+            "{err}"
+        );
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let err = link_project(&fake, "openai/prod", &file).unwrap_err();
+        assert!(err.contains("is not a folder"), "{err}");
+
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn unlink_reports_env_edit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "OPENAI_API_KEY=aw_ph_x\n").unwrap();
+        let Some(_guard) = read_only(&root) else {
+            return;
+        };
+        let fake = FakeDaemon::new(vec![Ok(Response::Unlinked(true))]);
+
+        let err = unlink_project(&fake, "openai/prod", &root).unwrap_err();
+
+        let env = root.join(".env");
+        assert!(
+            err.starts_with(&format!("unlinked, but cannot edit {}: ", env.display())),
+            "{err}"
+        );
+        assert_eq!(fake.ops(), ["unlink"]);
     }
 }
