@@ -1750,3 +1750,64 @@ async fn remove_unknown_key_is_refused() {
     assert!(e.contains("not registered"), "{e}");
     h.stop().await;
 }
+
+#[tokio::test]
+async fn stats_are_scoped_to_peer() {
+    let up = MockServer::start().await;
+    let mine = current_uid();
+    let foreign = mine + 1000;
+    let h = start_with(&up.uri(), me(0), |paths, _secrets| {
+        let log = CallLog::open(&paths.data_dir).unwrap();
+        let rec = |owner: u32, key: &str, status: u16| CallRecord {
+            at: chrono::Utc::now(),
+            owner,
+            token: "aw_ph_abcd".into(),
+            key: key.into(),
+            project: "/p".into(),
+            method: "POST".into(),
+            path: "/v1/x".into(),
+            status,
+            elapsed_ms: 1,
+        };
+        log.append(&rec(foreign, "openai/mine", 200)).unwrap();
+        log.append(&rec(mine, "openai/mine", 200)).unwrap();
+        log.append(&rec(mine, "openai/mine", 429)).unwrap();
+        log.append(&rec(mine, "openai/gone", 200)).unwrap();
+    })
+    .await;
+    assert_eq!(h.call(add("openai/mine", KEY, true)).await, Response::Ok);
+    assert_eq!(h.call(add("anthropic/idle", KEY, true)).await, Response::Ok);
+
+    let Response::Stats(stats) = h.call(Request::Stats { days: 3 }).await else {
+        panic!()
+    };
+    let names: Vec<&str> = stats.iter().map(|k| k.key.as_str()).collect();
+    assert_eq!(names, ["anthropic/idle", "openai/mine"]);
+    assert!(stats.iter().all(|k| k.days.len() == 3));
+    let today = chrono::Utc::now().date_naive();
+    let m = &stats[1].days[2];
+    // Allow for the date rolling over during the test.
+    if m.date == today {
+        assert_eq!((m.calls, m.rate_limited), (2, 1));
+    }
+    assert!(stats[0].days.iter().all(|d| d.calls == 0));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn stats_days_out_of_range() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    for days in [0, 31] {
+        let resp = h.call(Request::Stats { days }).await;
+        let Response::Error { message } = &resp else {
+            panic!("{resp:?}")
+        };
+        assert_eq!(message, "days must be between 1 and 30");
+    }
+    assert!(matches!(
+        h.call(Request::Stats { days: 30 }).await,
+        Response::Stats(_)
+    ));
+    h.stop().await;
+}

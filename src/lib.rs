@@ -15,5 +15,6 @@ pub mod ratelimit;
 pub mod redact;
 pub mod secret_store;
 pub mod services;
+pub mod stats;
 pub mod tokens;
 pub mod vault;

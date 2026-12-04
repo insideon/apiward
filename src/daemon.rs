@@ -448,6 +448,7 @@ async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
             memo,
         } => edit(ctx, owner, &name, issued_at, expires_at, memo).await,
         Request::Remove { name } => remove(ctx, owner, &name).await,
+        Request::Stats { days } => stats(ctx, owner, days).await,
         Request::Log {
             key,
             project,
@@ -467,6 +468,38 @@ async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
         }
     };
     result.unwrap_or_else(Response::error)
+}
+
+const MAX_STATS_DAYS: u32 = 30;
+
+/// Read-only, so it does not take `ctx.ops`.
+async fn stats(ctx: &Ctx, owner: u32, days: u32) -> Outcome {
+    if !(1..=MAX_STATS_DAYS).contains(&days) {
+        return Err(format!("days must be between 1 and {MAX_STATS_DAYS}"));
+    }
+    let mut keys: Vec<String> = ctx
+        .meta(owner)?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list()
+        .iter()
+        .map(|m| m.name.to_string())
+        .collect();
+    keys.sort();
+    let today = Utc::now().date_naive();
+    let since = (today - chrono::Duration::days(i64::from(days) - 1))
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is valid")
+        .and_utc();
+    let log = ctx.log.clone();
+    let records = match tokio::task::spawn_blocking(move || log.read_since(owner, since)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(format!("could not read call history: {e}")),
+        Err(_) => return Err("could not read call history".into()),
+    };
+    Ok(Response::Stats(crate::stats::aggregate(
+        &records, &keys, today, days,
+    )))
 }
 
 fn parse_name(name: &str) -> Result<KeyName, String> {

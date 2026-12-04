@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::calllog::CallRecord;
 use crate::model::{CheckRecord, KeyMeta};
+use crate::stats::KeyStats;
 
 /// Maximum size of a request line. Longer requests are rejected.
 pub const MAX_LINE: usize = 64 * 1024;
@@ -90,6 +91,10 @@ pub enum Request {
     Remove {
         name: String,
     },
+    /// Per-key daily call and 429 counts for the last `days` days (1..=30, UTC).
+    Stats {
+        days: u32,
+    },
 }
 
 /// `secret` is never printed.
@@ -164,6 +169,7 @@ impl fmt::Debug for Request {
                 .field("memo", memo)
                 .finish(),
             Request::Remove { name } => f.debug_struct("Remove").field("name", name).finish(),
+            Request::Stats { days } => f.debug_struct("Stats").field("days", days).finish(),
         }
     }
 }
@@ -199,6 +205,7 @@ pub enum Response {
         projects: Vec<PathBuf>,
     },
     Calls(Vec<CallRecord>),
+    Stats(Vec<KeyStats>),
     Error {
         message: String,
     },

@@ -75,6 +75,21 @@ impl CallLog {
             .take(limit)
             .collect())
     }
+
+    /// All of the owner's records at or after `since` (no limit), oldest first.
+    /// Malformed lines are skipped, as in `read`.
+    pub fn read_since(&self, owner: u32, since: DateTime<Utc>) -> io::Result<Vec<CallRecord>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<CallRecord>(l).ok())
+            .filter(|r| r.owner == owner && r.at >= since)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +198,32 @@ mod tests {
         assert!(log.read(&filter(503), 10).unwrap().is_empty());
         let text = std::fs::read_to_string(d.join("calls.jsonl")).unwrap();
         assert!(text.contains("\"owner\":501"), "{text}");
+    }
+
+    #[test]
+    fn read_since_filters_owner_and_time_and_skips_malformed() {
+        let d = tmp("since");
+        let log = CallLog::open(&d).unwrap();
+        let t = Utc::now();
+        let mut other = rec(t, "k/a", "/p");
+        other.owner = 502;
+        log.append(&rec(t - Duration::days(3), "k/a", "/p"))
+            .unwrap();
+        log.append(&rec(t, "k/a", "/p")).unwrap();
+        log.append(&other).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join("calls.jsonl"))
+                .unwrap();
+            writeln!(f, "not json").unwrap();
+        }
+        let got = log.read_since(501, t - Duration::days(1)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].owner, 501);
+        std::fs::remove_file(d.join("calls.jsonl")).unwrap();
+        assert!(log.read_since(501, t).unwrap().is_empty());
     }
 
     #[test]
