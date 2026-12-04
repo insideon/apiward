@@ -1378,9 +1378,12 @@ async fn rotate_metadata_failure_restores_old_key() {
 
     // keys.toml cannot be rewritten while the user directory is read-only.
     let user_dir = h.dir.join(format!("data/users/{}", current_uid()));
-    std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let Some(guard) = read_only(user_dir) else {
+        h.stop().await;
+        return;
+    };
     let resp = h.call(rotate("openai/prod", NEW, true)).await;
-    std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(guard);
 
     let msg = err_of(resp);
     assert!(!msg.contains(NEW), "{msg}");
@@ -1568,6 +1571,133 @@ async fn edit_rejects_issue_after_expiry() {
     h.stop().await;
 }
 
+/// Seeds `openai/prod` for the current user with metadata written by hand.
+fn seed_key(
+    paths: &DaemonPaths,
+    secrets: &MemoryStore,
+    issued_at: NaiveDate,
+    expires_at: Option<NaiveDate>,
+    usages: Vec<Usage>,
+) {
+    let name = KeyName::parse("openai/prod").unwrap();
+    secrets.set(current_uid(), &name, OLD).unwrap();
+    std::fs::create_dir_all(paths.user_dir(current_uid())).unwrap();
+    let mut meta = MetaStore::open(&paths.user_dir(current_uid())).unwrap();
+    meta.upsert(apiward::model::KeyMeta {
+        name,
+        issued_at,
+        expires_at,
+        memo: "memo".into(),
+        hint: "1111".into(),
+        usages,
+        history: vec![],
+        last_check: None,
+        old_key_pending: false,
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn edit_memo_only_works_on_inconsistent_legacy_dates() {
+    let h = start_with("http://127.0.0.1:1", me(0), |paths, secrets| {
+        // Written before the date check existed: issued after it expired.
+        seed_key(paths, secrets, d(2027, 3, 1), Some(d(2027, 1, 1)), vec![]);
+    })
+    .await;
+    let msg = "the issue date is after the expiry date";
+    // Memo only, and dates given equal to the stored ones: no date changes, no date check.
+    assert_eq!(
+        h.call(edit(
+            "openai/prod",
+            None,
+            ExpiryEdit::Keep,
+            Some("new memo")
+        ))
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        h.call(edit(
+            "openai/prod",
+            Some(d(2027, 3, 1)),
+            ExpiryEdit::Set(d(2027, 1, 1)),
+            Some("again")
+        ))
+        .await,
+        Response::Ok
+    );
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.memo, "again");
+    assert_eq!(edited_details(&meta), ["memo", "memo"]);
+    // A date change that leaves them inconsistent is still refused.
+    let e = err_of(
+        h.call(edit(
+            "openai/prod",
+            None,
+            ExpiryEdit::Set(d(2027, 2, 1)),
+            None,
+        ))
+        .await,
+    );
+    assert_eq!(e, msg);
+    // A date change that fixes them is accepted.
+    assert_eq!(
+        h.call(edit(
+            "openai/prod",
+            Some(d(2026, 12, 1)),
+            ExpiryEdit::Keep,
+            None
+        ))
+        .await,
+        Response::Ok
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn add_rejects_expiry_before_issue_date() {
+    let h = start("http://127.0.0.1:1").await;
+    let req = |expires_at| Request::Add {
+        name: "openai/prod".into(),
+        secret: zeroize::Zeroizing::new(KEY.to_string()),
+        issued_at: d(2026, 12, 3),
+        expires_at: Some(expires_at),
+        memo: String::new(),
+        skip_check: true,
+    };
+    let e = err_of(h.call(req(d(2026, 12, 2))).await);
+    assert_eq!(e, "the issue date is after the expiry date");
+    assert_eq!(stored(&h, "openai/prod"), None);
+    assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
+    // The same day is fine.
+    assert_eq!(h.call(req(d(2026, 12, 3))).await, Response::Ok);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_rejects_expiry_before_today() {
+    let h = start("http://127.0.0.1:1").await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let before = show_meta(&h, "openai/prod").await;
+    let req = |expires_at| Request::Rotate {
+        name: "openai/prod".into(),
+        secret: zeroize::Zeroizing::new(NEW.to_string()),
+        expires_at: Some(expires_at),
+        skip_check: true,
+    };
+    let e = err_of(h.call(req(today() - chrono::Duration::days(1))).await);
+    assert_eq!(e, "the issue date is after the expiry date");
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(OLD));
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    // Expiring a year from now is fine.
+    assert_eq!(
+        h.call(req(today() + chrono::Duration::days(365))).await,
+        Response::Ok
+    );
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(NEW));
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn edit_unknown_key_is_refused() {
     let h = start("http://127.0.0.1:1").await;
@@ -1588,14 +1718,14 @@ fn edit_wire_format() {
         panic!()
     };
     assert_eq!(expires_at, ExpiryEdit::Keep);
-    assert_eq!(
-        serde_json::to_string(&ExpiryEdit::Clear).unwrap(),
-        "\"Clear\""
-    );
-    assert_eq!(
-        serde_json::to_string(&ExpiryEdit::Set(d(2027, 1, 1))).unwrap(),
-        r#"{"Set":"2027-01-01"}"#
-    );
+    for (edit, wire) in [
+        (ExpiryEdit::Keep, r#""keep""#),
+        (ExpiryEdit::Clear, r#""clear""#),
+        (ExpiryEdit::Set(d(2027, 1, 1)), r#"{"set":"2027-01-01"}"#),
+    ] {
+        assert_eq!(serde_json::to_string(&edit).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<ExpiryEdit>(wire).unwrap(), edit);
+    }
 }
 
 fn remove(name: &str) -> Request {
@@ -1665,6 +1795,42 @@ async fn remove_revokes_tokens_and_lists_projects() {
         h.call(remove("openai/prod")).await,
         Response::Removed { projects: vec![] }
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn remove_reports_usage_projects_when_tokens_are_already_gone() {
+    // Shape of a retry after a failed remove: the tokens were revoked, the metadata
+    // (with its usages) is still there.
+    let h = start_with("http://127.0.0.1:1", me(0), |paths, secrets| {
+        let usages = vec![
+            Usage::Project {
+                path: "/p/zeta".into(),
+            },
+            Usage::Note {
+                text: "shared drive".into(),
+            },
+            Usage::Project {
+                path: "/p/alpha".into(),
+            },
+        ];
+        seed_key(paths, secrets, d(2026, 12, 3), None, usages);
+    })
+    .await;
+    // A live token for one of them too: reported once.
+    let _ = h
+        .call(Request::Link {
+            name: "openai/prod".into(),
+            project: "/p/alpha".into(),
+        })
+        .await;
+    assert_eq!(
+        h.call(remove("openai/prod")).await,
+        Response::Removed {
+            projects: vec!["/p/alpha".into(), "/p/zeta".into()]
+        }
+    );
+    assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
     h.stop().await;
 }
 
@@ -1887,6 +2053,7 @@ async fn check_all_continues_after_one_save_failure() {
 
     let user_dir = h.dir.join(format!("data/users/{}", current_uid()));
     let Some(guard) = read_only(user_dir) else {
+        h.stop().await;
         return;
     };
     let resp = h.call(check_all()).await;
@@ -1897,9 +2064,10 @@ async fn check_all_continues_after_one_save_failure() {
     };
     let names: Vec<&str> = results.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["openai/a", "openai/b"]);
+    // The real result is kept; the message says it was not saved.
     for (_, r) in &results {
-        assert_eq!(r.status, CheckStatus::Error);
-        assert_eq!(r.message, "could not save check result");
+        assert_eq!(r.status, CheckStatus::Ok);
+        assert_eq!(r.message, "ok; could not save check result");
     }
     h.stop().await;
 }

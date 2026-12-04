@@ -27,7 +27,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 /// What an edit does to the expiry date.
+/// On the wire: `"keep"`, `"clear"` or `{"set":"2027-01-01"}`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExpiryEdit {
     /// Leave the expiry date as it is.
     #[default]
@@ -200,7 +202,8 @@ pub enum Response {
         port: u16,
     },
     Unlinked(bool),
-    /// Projects whose tokens were revoked; their `.env` files may still hold the placeholder.
+    /// Projects of the revoked tokens and of the key's recorded usages (sorted, no duplicates);
+    /// their `.env` files may still hold the placeholder.
     Removed {
         projects: Vec<PathBuf>,
     },
@@ -252,9 +255,19 @@ pub fn send_checked(
 
 fn read_timeout_for(req: &Request) -> Duration {
     match req {
-        // Add and Rotate run a key check too, and may wait behind other changes.
-        Request::Check { .. } | Request::Add { .. } | Request::Rotate { .. } => CHECK_READ_TIMEOUT,
-        _ => READ_TIMEOUT,
+        // Checks can take long. Every state change waits for the daemon's change lock,
+        // which a running key check (including Add and Rotate) may hold.
+        Request::Check { .. }
+        | Request::Add { .. }
+        | Request::Rotate { .. }
+        | Request::Edit { .. }
+        | Request::Remove { .. }
+        | Request::MarkOldKeyRevoked { .. }
+        | Request::Link { .. }
+        | Request::Unlink { .. } => CHECK_READ_TIMEOUT,
+        Request::List | Request::Show { .. } | Request::Log { .. } | Request::Stats { .. } => {
+            READ_TIMEOUT
+        }
     }
 }
 
@@ -382,6 +395,42 @@ mod tests {
             skip_check: false,
         };
         assert_eq!(read_timeout_for(&rotate), CHECK_READ_TIMEOUT);
+        // Every other change waits for `ctx.ops`, which a running key check may hold.
+        let name = || "openai/prod".to_string();
+        for req in [
+            Request::Edit {
+                name: name(),
+                issued_at: None,
+                expires_at: ExpiryEdit::Keep,
+                memo: None,
+            },
+            Request::Remove { name: name() },
+            Request::MarkOldKeyRevoked { name: name() },
+            Request::Link {
+                name: name(),
+                project: "/p".into(),
+            },
+            Request::Unlink {
+                name: name(),
+                project: "/p".into(),
+            },
+            Request::Check { name: Some(name()) },
+        ] {
+            assert_eq!(read_timeout_for(&req), CHECK_READ_TIMEOUT, "{req:?}");
+        }
+        // Read-only requests keep the short timeout.
+        for req in [
+            Request::List,
+            Request::Show { name: name() },
+            Request::Log {
+                key: None,
+                project: None,
+                limit: 10,
+            },
+            Request::Stats { days: 7 },
+        ] {
+            assert_eq!(read_timeout_for(&req), READ_TIMEOUT, "{req:?}");
+        }
     }
 
     #[test]

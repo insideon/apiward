@@ -520,6 +520,16 @@ fn registered(ctx: &Ctx, owner: u32, name: &str) -> Result<KeyName, String> {
     Ok(name)
 }
 
+const DATE_ORDER: &str = "the issue date is after the expiry date";
+
+/// Refuses an expiry date before the issue date.
+fn dates_in_order(issued_at: NaiveDate, expires_at: Option<NaiveDate>) -> Result<(), String> {
+    if expires_at.is_some_and(|e| issued_at > e) {
+        return Err(DATE_ORDER.into());
+    }
+    Ok(())
+}
+
 struct NewKey {
     issued_at: NaiveDate,
     expires_at: Option<NaiveDate>,
@@ -556,6 +566,7 @@ async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: 
     if lock(&meta_store).get(&name).is_some() {
         return Err(format!("already registered: {name}; use rotate"));
     }
+    dates_in_order(new.issued_at, new.expires_at)?;
     sendable(&svc, &secret)?;
 
     let checked = if new.skip_check {
@@ -628,6 +639,8 @@ async fn rotate(
     let name = registered(ctx, owner, name)?;
     let meta_store = ctx.meta(owner)?;
     let svc = service_of(ctx, &name)?;
+    // The rotated key's issue date is today (UTC).
+    dates_in_order(Utc::now().date_naive(), expires_at)?;
     sendable(&svc, &secret)?;
 
     let secrets = ctx.secrets.clone();
@@ -714,18 +727,35 @@ async fn rotate(
 
 /// Revokes all tokens, deletes the value, then the metadata. A failure stops at that step
 /// without undoing the earlier ones: losing the tokens first is the safe order.
-/// `.env` files are not touched; the response lists the projects that may still hold a placeholder.
+/// `.env` files are not touched; the response lists the projects that may still hold a
+/// placeholder: those of the revoked tokens and of the key's recorded usages, so a retry
+/// after a partial failure still reports them.
 async fn remove(ctx: &Ctx, owner: u32, name: &str) -> Outcome {
     let _op = ctx.ops.lock().await;
     let name = registered(ctx, owner, name)?;
     let meta_store = ctx.meta(owner)?;
+    let usage_projects: Vec<PathBuf> = lock(&meta_store)
+        .get(&name)
+        .map(|meta| {
+            meta.usages
+                .into_iter()
+                .filter_map(|u| match u {
+                    Usage::Project { path } => Some(path),
+                    Usage::Note { .. } => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let projects = ctx
+    let mut projects = ctx
         .tokens
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .revoke_all_for_key(owner, &name)
         .map_err(|e| e.to_string())?;
+    projects.extend(usage_projects);
+    projects.sort();
+    projects.dedup();
 
     let secrets = ctx.secrets.clone();
     let key = name.clone();
@@ -790,15 +820,17 @@ async fn edit(
         ExpiryEdit::Clear => None,
         ExpiryEdit::Set(d) => Some(d),
     };
-    if new_expires.is_some_and(|e| new_issued > e) {
-        return Err("the issue date is after the expiry date".into());
-    }
     let mut changed = Vec::new();
     if new_issued != meta.issued_at {
         changed.push("issued_at");
     }
     if new_expires != meta.expires_at {
         changed.push("expires_at");
+    }
+    // Only a date change is checked, so a memo edit still works on dates stored
+    // out of order before the check existed.
+    if !changed.is_empty() {
+        dates_in_order(new_issued, new_expires)?;
     }
     if memo.as_ref().is_some_and(|x| *x != meta.memo) {
         changed.push("memo");
@@ -902,7 +934,7 @@ async fn check(ctx: &Ctx, owner: u32, name: Option<&str>) -> Outcome {
 
 /// Checks every key, taking `ctx.ops` for one key at a time so other changes can run
 /// in between. A key removed meanwhile is left out; a key whose result cannot be
-/// saved is reported as an error and the run goes on.
+/// saved keeps its real status, with a note in the message, and the run goes on.
 async fn check_all(ctx: &Ctx, owner: u32) -> Outcome {
     let meta_store = ctx.meta(owner)?;
     let names: Vec<KeyName> = lock(&meta_store)
@@ -917,14 +949,16 @@ async fn check_all(ctx: &Ctx, owner: u32) -> Outcome {
             continue;
         }
         let out = check_one(ctx, owner, &name).await;
-        let record = match save_check(&meta_store, &name, &out) {
-            Ok(()) => out.record,
-            Err(_) => CheckRecord {
-                at: Utc::now(),
-                status: CheckStatus::Error,
-                message: "could not save check result".into(),
-            },
-        };
+        let mut record = out.record.clone();
+        if save_check(&meta_store, &name, &out).is_err() {
+            // The check itself ran: keep its status, and say the result was not saved.
+            const NOT_SAVED: &str = "could not save check result";
+            record.message = if record.message.is_empty() {
+                NOT_SAVED.into()
+            } else {
+                format!("{}; {NOT_SAVED}", record.message)
+            };
+        }
         results.push((name.to_string(), record));
     }
     Ok(Response::Checked(results))
