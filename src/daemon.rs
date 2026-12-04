@@ -23,12 +23,14 @@ use crate::check::{CheckOutcome, check_key};
 use crate::config::{ConfigError, DaemonConfig, NOT_ALLOWED};
 use crate::ipc::{MAX_LINE, Request, Response, TokenBindingView};
 use crate::meta_store::{MetaStore, StoreError};
-use crate::model::{CheckRecord, CheckStatus, HistoryKind, KeyMeta, KeyName, Usage, hint_of};
+use crate::model::{
+    CheckRecord, CheckStatus, HistoryEvent, HistoryKind, KeyMeta, KeyName, Usage, hint_of,
+};
 use crate::paths::{self, DaemonPaths};
 use crate::proxy::{self, ProxyState, ServiceLookup};
 use crate::ratelimit::RateLimiter;
 use crate::secret_store::{self, SecretStore};
-use crate::services::builtin;
+use crate::services::{ServiceDef, builtin};
 use crate::tokens::TokenStore;
 use crate::vault::VaultStore;
 
@@ -432,6 +434,13 @@ async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
         Request::Check { name } => check(ctx, owner, name.as_deref()).await,
         Request::Link { name, project } => link(ctx, owner, &name, project).await,
         Request::Unlink { name, project } => unlink(ctx, owner, &name, project).await,
+        Request::Rotate {
+            name,
+            secret,
+            expires_at,
+            skip_check,
+        } => rotate(ctx, owner, &name, secret, expires_at, skip_check).await,
+        Request::MarkOldKeyRevoked { name } => mark_old_key_revoked(ctx, owner, &name).await,
         Request::Log {
             key,
             project,
@@ -478,19 +487,36 @@ struct NewKey {
     skip_check: bool,
 }
 
-async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: NewKey) -> Outcome {
-    let _op = ctx.ops.lock().await;
-    let name = parse_name(name)?;
-    let meta_store = ctx.meta(owner)?;
-    let svc = (ctx.services)(&name.service).ok_or_else(|| {
+fn service_of(ctx: &Ctx, name: &KeyName) -> Result<ServiceDef, String> {
+    (ctx.services)(&name.service).ok_or_else(|| {
         format!(
             "unknown service: {} (custom services are not supported yet)",
             name.service
         )
-    })?;
+    })
+}
+
+/// Refuses a key the proxy could not put in the service's auth header.
+fn sendable(svc: &ServiceDef, secret: &str) -> Result<(), String> {
+    if svc.header_value_ok(secret) {
+        Ok(())
+    } else {
+        Err(
+            "key contains characters that cannot be sent to the service (check for line breaks or spaces)"
+                .into(),
+        )
+    }
+}
+
+async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: NewKey) -> Outcome {
+    let _op = ctx.ops.lock().await;
+    let name = parse_name(name)?;
+    let meta_store = ctx.meta(owner)?;
+    let svc = service_of(ctx, &name)?;
     if lock(&meta_store).get(&name).is_some() {
         return Err(format!("already registered: {name}; use rotate"));
     }
+    sendable(&svc, &secret)?;
 
     let checked = if new.skip_check {
         None
@@ -526,6 +552,7 @@ async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: 
         usages: vec![],
         history: vec![],
         last_check: checked.as_ref().map(|c| c.record.clone()),
+        old_key_pending: false,
     };
     let saved = {
         let mut m = lock(&meta_store);
@@ -544,6 +571,124 @@ async fn add(ctx: &Ctx, owner: u32, name: &str, secret: Zeroizing<String>, new: 
         let _ = tokio::task::spawn_blocking(move || secrets.delete(owner, &key)).await;
         return Err(e.to_string());
     }
+    Ok(Response::Ok)
+}
+
+/// Replaces the key value; tokens, usages and memo stay. The old value is restored
+/// if the metadata cannot be saved.
+async fn rotate(
+    ctx: &Ctx,
+    owner: u32,
+    name: &str,
+    secret: Zeroizing<String>,
+    expires_at: Option<NaiveDate>,
+    skip_check: bool,
+) -> Outcome {
+    let _op = ctx.ops.lock().await;
+    let name = registered(ctx, owner, name)?;
+    let meta_store = ctx.meta(owner)?;
+    let svc = service_of(ctx, &name)?;
+    sendable(&svc, &secret)?;
+
+    let secrets = ctx.secrets.clone();
+    let key = name.clone();
+    let old: Option<Zeroizing<String>> =
+        match tokio::task::spawn_blocking(move || secrets.get(owner, &key)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(format!("could not read key store: {e}")),
+            Err(_) => return Err("could not read key store".into()),
+        };
+    if old.as_ref().is_some_and(|o| o.as_str() == secret.as_str()) {
+        return Err("the new key is the same as the current key".into());
+    }
+
+    let checked = if skip_check {
+        None
+    } else {
+        let out = check_key(&ctx.http, &svc, &secret).await;
+        if out.record.status != CheckStatus::Ok {
+            return Err(format!(
+                "key check failed, not rotated ({name}): {}",
+                out.record.message
+            ));
+        }
+        Some(out)
+    };
+
+    let hint = hint_of(&secret);
+    let secrets = ctx.secrets.clone();
+    let key = name.clone();
+    // The key value is used and wiped inside this closure.
+    match tokio::task::spawn_blocking(move || secrets.set(owner, &key, &secret)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("could not store key: {e}")),
+        Err(_) => return Err("could not store key".into()),
+    }
+
+    // History events go into the same write as the fields, so the save is all or nothing.
+    let saved = {
+        let mut m = lock(&meta_store);
+        match m.get(&name) {
+            Some(mut meta) => {
+                let now = Utc::now();
+                meta.issued_at = now.date_naive();
+                // The old expiry belongs to the old key and is not carried over.
+                meta.expires_at = expires_at.or(checked.as_ref().and_then(|c| c.expires_at));
+                meta.hint = hint;
+                meta.last_check = checked.as_ref().map(|c| c.record.clone());
+                meta.old_key_pending = true;
+                meta.history.push(HistoryEvent {
+                    at: now,
+                    kind: HistoryKind::Rotated,
+                    detail: "rotated".into(),
+                });
+                if let Some(c) = &checked {
+                    meta.history.push(HistoryEvent {
+                        at: now,
+                        kind: HistoryKind::Checked,
+                        detail: c.record.message.clone(),
+                    });
+                }
+                m.upsert(meta).map_err(|e| e.to_string())
+            }
+            None => Err(not_registered(&name)),
+        }
+    };
+    if let Err(e) = saved {
+        // Without the new metadata, the old key stays in use.
+        let secrets = ctx.secrets.clone();
+        let key = name.clone();
+        let restored = tokio::task::spawn_blocking(move || match &old {
+            Some(old) => secrets.set(owner, &key, old),
+            None => secrets.delete(owner, &key),
+        })
+        .await;
+        return Err(match restored {
+            Ok(Ok(())) => e,
+            Ok(Err(re)) => format!("{e}; could not restore the previous key: {re}"),
+            Err(_) => format!("{e}; could not restore the previous key"),
+        });
+    }
+    Ok(Response::Ok)
+}
+
+/// Clears `old_key_pending`. Recorded once: an already-cleared flag changes nothing.
+async fn mark_old_key_revoked(ctx: &Ctx, owner: u32, name: &str) -> Outcome {
+    let _op = ctx.ops.lock().await;
+    let name = registered(ctx, owner, name)?;
+    let meta_store = ctx.meta(owner)?;
+    let mut m = lock(&meta_store);
+    let mut meta = m.get(&name).ok_or_else(|| not_registered(&name))?;
+    if !meta.old_key_pending {
+        return Ok(Response::Ok);
+    }
+    meta.old_key_pending = false;
+    meta.history.push(HistoryEvent {
+        at: Utc::now(),
+        kind: HistoryKind::OldKeyRevoked,
+        detail: "old key revoked".into(),
+    });
+    m.upsert(meta).map_err(|e| e.to_string())?;
     Ok(Response::Ok)
 }
 

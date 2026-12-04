@@ -1,6 +1,6 @@
 //! Management socket protocol: one request line and one response line (JSON) per connection.
 //!
-//! No request returns a key value. The only place a key value passes through is the `Add` request.
+//! No request returns a key value. Key values pass through only the `Add` and `Rotate` requests.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -56,6 +56,17 @@ pub enum Request {
         project: Option<PathBuf>,
         limit: usize,
     },
+    /// Replaces a registered key's value. Linked projects keep their placeholder tokens.
+    Rotate {
+        name: String,
+        secret: Zeroizing<String>,
+        expires_at: Option<NaiveDate>,
+        skip_check: bool,
+    },
+    /// The user revoked the pre-rotation key at the service.
+    MarkOldKeyRevoked {
+        name: String,
+    },
 }
 
 /// `secret` is never printed.
@@ -100,6 +111,22 @@ impl fmt::Debug for Request {
                 .field("key", key)
                 .field("project", project)
                 .field("limit", limit)
+                .finish(),
+            Request::Rotate {
+                name,
+                secret: _,
+                expires_at,
+                skip_check,
+            } => f
+                .debug_struct("Rotate")
+                .field("name", name)
+                .field("secret", &"[hidden]")
+                .field("expires_at", expires_at)
+                .field("skip_check", skip_check)
+                .finish(),
+            Request::MarkOldKeyRevoked { name } => f
+                .debug_struct("MarkOldKeyRevoked")
+                .field("name", name)
                 .finish(),
         }
     }
@@ -210,7 +237,7 @@ fn send_with_timeout(
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
-    // The buffer may hold the key value from `Add`, so it is wiped after use.
+    // The buffer may hold the key value from `Add` or `Rotate`, so it is wiped after use.
     let mut line = Zeroizing::new(serde_json::to_string(req).map_err(|_| IpcError::Protocol)?);
     line.push('\n');
     let write_result = (&stream).write_all(line.as_bytes());
@@ -266,6 +293,20 @@ mod tests {
         };
         let _: &Zeroizing<String> = &secret;
         assert_eq!(secret.as_str(), "sk-very-secret");
+    }
+
+    #[test]
+    fn rotate_debug_hides_secret() {
+        let req = Request::Rotate {
+            name: "openai/prod".into(),
+            secret: Zeroizing::new("sk-new-secret-2222".to_string()),
+            expires_at: None,
+            skip_check: false,
+        };
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("sk-new-secret-2222"), "{shown}");
+        assert!(shown.contains("[hidden]"), "{shown}");
+        assert!(shown.contains("openai/prod"), "{shown}");
     }
 
     #[test]

@@ -144,6 +144,7 @@ mod tests {
             usages: vec![],
             history: vec![],
             last_check: None,
+            old_key_pending: false,
         }
     }
 

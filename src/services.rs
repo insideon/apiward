@@ -5,6 +5,7 @@ use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{HeaderMap, Method};
 use thiserror::Error;
 use url::Url;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthStyle {
@@ -134,17 +135,29 @@ impl ServiceDef {
         (!token.is_empty()).then(|| token.to_string())
     }
 
+    /// The auth header value `apply_key` sends, or `None` if the key cannot be a header value.
+    fn auth_value(&self, key: &str) -> Option<HeaderValue> {
+        let value = Zeroizing::new(match self.auth {
+            AuthStyle::Bearer => format!("Bearer {key}"),
+            AuthStyle::Header(_) => key.to_string(),
+        });
+        let mut v = HeaderValue::from_str(&value).ok()?;
+        v.set_sensitive(true);
+        Some(v)
+    }
+
+    /// Whether `apply_key` can send this key (no line breaks or other bytes invalid in a header value).
+    pub fn header_value_ok(&self, key: &str) -> bool {
+        self.auth_value(key).is_some()
+    }
+
     /// Removes all incoming auth headers and sets the real key.
     /// If the key contains characters that are invalid in a header value, no auth header is set (the key is never used elsewhere).
+    /// `add` and `rotate` refuse such keys, so this only happens to keys stored before that check.
     pub fn apply_key(&self, headers: &mut HeaderMap, key: &str) {
         headers.remove(AUTHORIZATION);
         headers.remove("x-api-key");
-        let value = match self.auth {
-            AuthStyle::Bearer => format!("Bearer {key}"),
-            AuthStyle::Header(_) => key.to_string(),
-        };
-        if let Ok(mut v) = HeaderValue::from_str(&value) {
-            v.set_sensitive(true);
+        if let Some(v) = self.auth_value(key) {
             headers.insert(self.auth_header_name(), v);
         }
     }
@@ -406,6 +419,17 @@ mod tests {
         builtin("anthropic").unwrap().apply_key(&mut h, "k");
         assert_eq!(h.get("x-api-key").unwrap(), "k");
         assert!(h.get(AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn header_value_ok_rejects_unsendable_keys() {
+        for id in ["openai", "anthropic"] {
+            let s = builtin(id).unwrap();
+            assert!(s.header_value_ok("sk-abc123"), "{id}");
+            assert!(!s.header_value_ok("sk-abc\ndef"), "{id}");
+            assert!(!s.header_value_ok("sk-abc\rdef"), "{id}");
+            assert!(!s.header_value_ok("sk-abc\0def"), "{id}");
+        }
     }
 
     #[test]

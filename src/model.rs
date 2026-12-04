@@ -117,6 +117,9 @@ pub struct KeyMeta {
     #[serde(default)]
     pub history: Vec<HistoryEvent>,
     pub last_check: Option<CheckRecord>,
+    /// The key was rotated and the old key has not been revoked at the service yet.
+    #[serde(default)]
+    pub old_key_pending: bool,
 }
 
 /// Last 4 characters of the secret; `****` if it has 4 or fewer.
@@ -197,6 +200,7 @@ mod tests {
                 status: CheckStatus::Ok,
                 message: String::new(),
             }),
+            old_key_pending: true,
         };
         let s = serde_json::to_string(&meta).unwrap();
         let back: KeyMeta = serde_json::from_str(&s).unwrap();
@@ -225,5 +229,6 @@ mod tests {
         let m: KeyMeta = serde_json::from_str(json).unwrap();
         assert_eq!(m.memo, "");
         assert!(m.usages.is_empty() && m.history.is_empty());
+        assert!(!m.old_key_pending);
     }
 }

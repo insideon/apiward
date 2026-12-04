@@ -119,11 +119,22 @@ async fn start_with(
     config: DaemonConfig,
     seed: impl FnOnce(&DaemonPaths, &MemoryStore),
 ) -> Harness {
+    start_wrapped(upstream, config, seed, |m| m).await
+}
+
+/// Like `start_with`, but the daemon sees the store returned by `wrap`
+/// (which wraps the harness's `MemoryStore`).
+async fn start_wrapped(
+    upstream: &str,
+    config: DaemonConfig,
+    seed: impl FnOnce(&DaemonPaths, &MemoryStore),
+    wrap: impl FnOnce(Arc<MemoryStore>) -> Arc<dyn SecretStore>,
+) -> Harness {
     let dir = tmp_dir();
     let secrets = Arc::new(MemoryStore::default());
     let paths = dp(&dir);
     seed(&paths, &secrets);
-    let handle = Daemon::with_paths(paths, secrets.clone(), config, services(upstream))
+    let handle = Daemon::with_paths(paths, wrap(secrets.clone()), config, services(upstream))
         .spawn()
         .await
         .unwrap();
@@ -723,6 +734,7 @@ async fn log_and_list_are_scoped_to_peer() {
             usages: vec![],
             history: vec![],
             last_check: None,
+            old_key_pending: false,
         })
         .unwrap();
         CallLog::open(&paths.data_dir)
@@ -1012,4 +1024,366 @@ async fn unprobeable_socket_path_is_not_removed() {
     ));
     assert!(dir.join("run/aw.sock").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Rotate ----
+
+const OLD: &str = "sk-old-1111";
+const NEW: &str = "sk-new-2222";
+
+fn rotate(name: &str, secret: &str, skip_check: bool) -> Request {
+    Request::Rotate {
+        name: name.into(),
+        secret: zeroize::Zeroizing::new(secret.to_string()),
+        expires_at: None,
+        skip_check,
+    }
+}
+
+fn today() -> NaiveDate {
+    chrono::Utc::now().date_naive()
+}
+
+fn err_of(r: Response) -> String {
+    match r {
+        Response::Error { message } => message,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+/// Key check for `key`: GET /v1/models answers `status`.
+async fn mount_check_for(up: &MockServer, key: &str, status: u16) {
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", format!("Bearer {key}").as_str()))
+        .respond_with(ResponseTemplate::new(status))
+        .mount(up)
+        .await;
+}
+
+/// POST /v1/echo answers with which key it received.
+async fn mount_echo(up: &MockServer) {
+    for (key, body) in [(OLD, "old"), (NEW, "new")] {
+        Mock::given(method("POST"))
+            .and(path("/v1/echo"))
+            .and(header("authorization", format!("Bearer {key}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(up)
+            .await;
+    }
+}
+
+async fn link_token(h: &Harness, name: &str) -> String {
+    let resp = h
+        .call(Request::Link {
+            name: name.into(),
+            project: "/p/app".into(),
+        })
+        .await;
+    let Response::Linked { token, .. } = resp else {
+        panic!("{resp:?}")
+    };
+    token
+}
+
+/// Which key the upstream received for a proxied call with `token`.
+async fn proxied_key(h: &Harness, token: &str) -> String {
+    reqwest::Client::new()
+        .post(format!("{}/openai/v1/echo", h.proxy_base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+async fn show_meta(h: &Harness, name: &str) -> apiward::model::KeyMeta {
+    let resp = h.call(Request::Show { name: name.into() }).await;
+    let Response::Key { meta, .. } = resp else {
+        panic!("{resp:?}")
+    };
+    meta
+}
+
+fn stored(h: &Harness, name: &str) -> Option<String> {
+    h.secrets
+        .get(current_uid(), &KeyName::parse(name).unwrap())
+        .unwrap()
+        .map(|v| v.to_string())
+}
+
+#[tokio::test]
+async fn rotate_replaces_key_and_keeps_tokens() {
+    let up = MockServer::start().await;
+    mount_check_for(&up, NEW, 200).await;
+    mount_echo(&up).await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let token = link_token(&h, "openai/prod").await;
+    assert_eq!(proxied_key(&h, &token).await, "old");
+    assert!(!show_meta(&h, "openai/prod").await.old_key_pending);
+
+    let resp = h.call(rotate("openai/prod", NEW, false)).await;
+    assert_eq!(resp, Response::Ok);
+
+    // Same placeholder token, new real key.
+    assert_eq!(proxied_key(&h, &token).await, "new");
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(NEW));
+
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.hint, "2222");
+    assert_eq!(meta.issued_at, today());
+    assert_eq!(meta.expires_at, None);
+    assert!(meta.old_key_pending);
+    assert_eq!(meta.last_check.as_ref().unwrap().status, CheckStatus::Ok);
+    assert_eq!(meta.memo, "memo");
+    assert_eq!(
+        meta.usages,
+        vec![Usage::Project {
+            path: "/p/app".into()
+        }]
+    );
+    let kinds: Vec<HistoryKind> = meta.history.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            HistoryKind::Added,
+            HistoryKind::TokenIssued,
+            HistoryKind::Rotated,
+            HistoryKind::Checked
+        ]
+    );
+    let rotated = meta
+        .history
+        .iter()
+        .find(|e| e.kind == HistoryKind::Rotated)
+        .unwrap();
+    assert_eq!(rotated.detail, "rotated");
+    let text = serde_json::to_string(&meta).unwrap();
+    assert!(!text.contains(NEW) && !text.contains(OLD), "{text}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_skip_check_ends_with_rotated_and_takes_given_expiry() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    let mut req = add("openai/prod", OLD, true);
+    if let Request::Add { expires_at, .. } = &mut req {
+        *expires_at = NaiveDate::from_ymd_opt(2027, 1, 1);
+    }
+    assert_eq!(h.call(req).await, Response::Ok);
+
+    // No expiry given: the old expiry is not carried over.
+    assert_eq!(h.call(rotate("openai/prod", NEW, true)).await, Response::Ok);
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.expires_at, None);
+    assert_eq!(meta.last_check, None);
+    assert_eq!(meta.history.last().unwrap().kind, HistoryKind::Rotated);
+
+    let expiry = NaiveDate::from_ymd_opt(2027, 6, 30);
+    let req = Request::Rotate {
+        name: "openai/prod".into(),
+        secret: zeroize::Zeroizing::new("sk-third-3333".into()),
+        expires_at: expiry,
+        skip_check: true,
+    };
+    assert_eq!(h.call(req).await, Response::Ok);
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.expires_at, expiry);
+    assert_eq!(meta.hint, "3333");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_check_failure_keeps_old_key() {
+    let up = MockServer::start().await;
+    mount_check_for(&up, NEW, 401).await;
+    mount_echo(&up).await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let token = link_token(&h, "openai/prod").await;
+    let before = show_meta(&h, "openai/prod").await;
+
+    let msg = err_of(h.call(rotate("openai/prod", NEW, false)).await);
+    assert!(
+        msg.starts_with("key check failed, not rotated (openai/prod): "),
+        "{msg}"
+    );
+    assert!(!msg.contains(NEW), "{msg}");
+
+    assert_eq!(proxied_key(&h, &token).await, "old");
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(OLD));
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+/// Wraps a `MemoryStore`; `set` fails once it has succeeded `ok_sets` times.
+struct FailingSetStore {
+    inner: Arc<MemoryStore>,
+    ok_sets: usize,
+    sets: AtomicUsize,
+}
+
+impl SecretStore for FailingSetStore {
+    fn get(
+        &self,
+        owner: u32,
+        name: &KeyName,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward::secret_store::StoreError> {
+        self.inner.get(owner, name)
+    }
+    fn set(
+        &self,
+        owner: u32,
+        name: &KeyName,
+        value: &str,
+    ) -> Result<(), apiward::secret_store::StoreError> {
+        if self.sets.fetch_add(1, Ordering::SeqCst) >= self.ok_sets {
+            return Err(apiward::secret_store::StoreError::Io(
+                std::io::Error::other("disk full"),
+            ));
+        }
+        self.inner.set(owner, name, value)
+    }
+    fn delete(&self, owner: u32, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
+        self.inner.delete(owner, name)
+    }
+}
+
+#[tokio::test]
+async fn rotate_store_failure_keeps_old_key() {
+    let up = MockServer::start().await;
+    mount_echo(&up).await;
+    let h = start_wrapped(
+        &up.uri(),
+        me(0),
+        |_, _| {},
+        |inner| {
+            Arc::new(FailingSetStore {
+                inner,
+                ok_sets: 1,
+                sets: AtomicUsize::new(0),
+            })
+        },
+    )
+    .await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let token = link_token(&h, "openai/prod").await;
+    let before = show_meta(&h, "openai/prod").await;
+
+    let msg = err_of(h.call(rotate("openai/prod", NEW, true)).await);
+    assert!(msg.contains("could not store key"), "{msg}");
+    assert!(!msg.contains(NEW), "{msg}");
+
+    assert_eq!(proxied_key(&h, &token).await, "old");
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(OLD));
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_same_key_is_refused() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let before = show_meta(&h, "openai/prod").await;
+    let msg = err_of(h.call(rotate("openai/prod", OLD, true)).await);
+    assert_eq!(msg, "the new key is the same as the current key");
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_unknown_key_is_refused() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    let msg = err_of(h.call(rotate("openai/nope", NEW, true)).await);
+    assert_eq!(msg, "key not registered: openai/nope");
+    assert_eq!(stored(&h, "openai/nope"), None);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rejects_key_that_cannot_be_a_header() {
+    const BAD: &str = "sk-abc\ndef";
+    const MSG: &str = "key contains characters that cannot be sent to the service (check for line breaks or spaces)";
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+
+    let msg = err_of(h.call(add("openai/bad", BAD, true)).await);
+    assert_eq!(msg, MSG);
+    assert_eq!(stored(&h, "openai/bad"), None);
+    assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
+
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let before = show_meta(&h, "openai/prod").await;
+    let msg = err_of(h.call(rotate("openai/prod", BAD, true)).await);
+    assert_eq!(msg, MSG);
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(OLD));
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn mark_old_key_revoked_clears_flag_once() {
+    let up = MockServer::start().await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    assert_eq!(h.call(rotate("openai/prod", NEW, true)).await, Response::Ok);
+    assert!(show_meta(&h, "openai/prod").await.old_key_pending);
+
+    let mark = || Request::MarkOldKeyRevoked {
+        name: "openai/prod".into(),
+    };
+    assert_eq!(h.call(mark()).await, Response::Ok);
+    assert_eq!(h.call(mark()).await, Response::Ok);
+
+    let meta = show_meta(&h, "openai/prod").await;
+    assert!(!meta.old_key_pending);
+    let revoked: Vec<_> = meta
+        .history
+        .iter()
+        .filter(|e| e.kind == HistoryKind::OldKeyRevoked)
+        .collect();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].detail, "old key revoked");
+    assert_eq!(
+        meta.history.last().unwrap().kind,
+        HistoryKind::OldKeyRevoked
+    );
+
+    let msg = err_of(
+        h.call(Request::MarkOldKeyRevoked {
+            name: "openai/nope".into(),
+        })
+        .await,
+    );
+    assert_eq!(msg, "key not registered: openai/nope");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rotate_metadata_failure_restores_old_key() {
+    let up = MockServer::start().await;
+    mount_echo(&up).await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let token = link_token(&h, "openai/prod").await;
+    let before = show_meta(&h, "openai/prod").await;
+
+    // keys.toml cannot be rewritten while the user directory is read-only.
+    let user_dir = h.dir.join(format!("data/users/{}", current_uid()));
+    std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let resp = h.call(rotate("openai/prod", NEW, true)).await;
+    std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let msg = err_of(resp);
+    assert!(!msg.contains(NEW), "{msg}");
+    assert_eq!(stored(&h, "openai/prod").as_deref(), Some(OLD));
+    assert_eq!(proxied_key(&h, &token).await, "old");
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
 }
