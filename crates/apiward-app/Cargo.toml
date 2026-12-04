@@ -1,0 +1,23 @@
+[package]
+name = "apiward-app"
+version.workspace = true
+edition.workspace = true
+
+# The menu bar app. It talks to the daemon only through apiward-core's
+# peer-checked socket client and never holds a key value itself.
+[lib]
+name = "apiward_app_lib"
+
+[[bin]]
+name = "apiward-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+apiward-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }

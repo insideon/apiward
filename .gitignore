@@ -1,2 +1,5 @@
 /target
 /.superpowers/
+crates/apiward-app/ui/node_modules/
+crates/apiward-app/ui/dist/
+crates/apiward-app/gen/

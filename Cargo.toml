@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/apiward-core", "crates/apiward-daemon"]
+members = ["crates/apiward-core", "crates/apiward-daemon", "crates/apiward-app"]
 resolver = "3"
 
 [workspace.package]
