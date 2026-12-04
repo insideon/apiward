@@ -112,11 +112,19 @@ pub const UNKNOWN_SERVICE: &str = "unknown service";
 /// is what the daemon and `env_path` see.
 fn project_dir(p: &Path) -> Result<PathBuf, String> {
     if !p.is_absolute() {
-        return Err("project folder must be an absolute path".into());
+        return Err(NOT_ABSOLUTE.into());
     }
-    let dir = p
-        .canonicalize()
-        .map_err(|e| format!("cannot open project folder {}: {e}", p.display()))?;
+    let dir = p.canonicalize().map_err(|e| open_error(p, &e))?;
+    require_dir(dir)
+}
+
+const NOT_ABSOLUTE: &str = "project folder must be an absolute path";
+
+fn open_error(p: &Path, e: &std::io::Error) -> String {
+    format!("cannot open project folder {}: {e}", p.display())
+}
+
+fn require_dir(dir: PathBuf) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
     }
@@ -339,20 +347,31 @@ pub fn link_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<LinkDo
 }
 
 /// Unlinks the key from `project` and deletes its two lines from the `.env`.
-/// Returns whether a binding existed.
+/// Returns whether a binding existed. A folder that no longer exists is
+/// unlinked by the absolute path as given (the daemon's stored path) and has
+/// no `.env` to edit.
 pub fn unlink_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<bool, String> {
-    let project = &project_dir(project)?;
+    if !project.is_absolute() {
+        return Err(NOT_ABSOLUTE.into());
+    }
+    let existing = match project.canonicalize() {
+        Ok(dir) => Some(require_dir(dir)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(open_error(project, &e)),
+    };
     let svc = service_of(name)?;
     let req = Request::Unlink {
         name: name.to_string(),
-        project: project.to_path_buf(),
+        project: existing.clone().unwrap_or_else(|| project.to_path_buf()),
     };
     let Response::Unlinked(removed) = request(d, &req)? else {
         return Err(INVALID_RESPONSE.into());
     };
-    let env = env_path(project);
-    dotenv::remove(&env, &[svc.key_env, svc.base_env])
-        .map_err(|e| format!("unlinked, but cannot edit {}: {e}", env.display()))?;
+    if let Some(dir) = existing {
+        let env = env_path(&dir);
+        dotenv::remove(&env, &[svc.key_env, svc.base_env])
+            .map_err(|e| format!("unlinked, but cannot edit {}: {e}", env.display()))?;
+    }
     Ok(removed)
 }
 
@@ -821,5 +840,22 @@ mod tests {
             "{err}"
         );
         assert_eq!(fake.ops(), ["unlink"]);
+    }
+
+    #[test]
+    fn unlink_deleted_project_sends_path_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().canonicalize().unwrap().join("deleted");
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let fake = FakeDaemon::new(vec![Ok(Response::Unlinked(true))]);
+
+        assert!(unlink_project(&fake, "openai/prod", &gone).unwrap());
+
+        assert_eq!(
+            fake.requests(),
+            vec![json!({"op": "unlink", "name": "openai/prod", "project": gone})]
+        );
+        assert!(!gone.exists());
     }
 }
