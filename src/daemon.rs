@@ -865,34 +865,67 @@ async fn check_one(ctx: &Ctx, owner: u32, name: &KeyName) -> CheckOutcome {
     }
 }
 
-async fn check(ctx: &Ctx, owner: u32, name: Option<&str>) -> Outcome {
-    let _op = ctx.ops.lock().await;
-    let meta_store = ctx.meta(owner)?;
-    let names = match name {
-        Some(n) => vec![registered(ctx, owner, n)?],
-        None => lock(&meta_store)
-            .list()
-            .into_iter()
-            .map(|m| m.name)
-            .collect(),
+/// Stores a check result and its history entry in one write. Call with `ctx.ops` held.
+fn save_check(
+    meta_store: &Mutex<MetaStore>,
+    name: &KeyName,
+    out: &CheckOutcome,
+) -> Result<(), String> {
+    let mut m = lock(meta_store);
+    let Some(mut meta) = m.get(name) else {
+        return Ok(());
     };
+    meta.last_check = Some(out.record.clone());
+    // The github expiry date is filled in only when the user left it empty.
+    if meta.expires_at.is_none() {
+        meta.expires_at = out.expires_at;
+    }
+    meta.history.push(HistoryEvent {
+        at: Utc::now(),
+        kind: HistoryKind::Checked,
+        detail: out.record.message.clone(),
+    });
+    m.upsert(meta).map_err(|e| e.to_string())
+}
+
+async fn check(ctx: &Ctx, owner: u32, name: Option<&str>) -> Outcome {
+    let Some(name) = name else {
+        return check_all(ctx, owner).await;
+    };
+    let _op = ctx.ops.lock().await;
+    let name = registered(ctx, owner, name)?;
+    let meta_store = ctx.meta(owner)?;
+    let out = check_one(ctx, owner, &name).await;
+    save_check(&meta_store, &name, &out)?;
+    Ok(Response::Checked(vec![(name.to_string(), out.record)]))
+}
+
+/// Checks every key, taking `ctx.ops` for one key at a time so other changes can run
+/// in between. A key removed meanwhile is left out; a key whose result cannot be
+/// saved is reported as an error and the run goes on.
+async fn check_all(ctx: &Ctx, owner: u32) -> Outcome {
+    let meta_store = ctx.meta(owner)?;
+    let names: Vec<KeyName> = lock(&meta_store)
+        .list()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
     let mut results = Vec::with_capacity(names.len());
     for name in names {
-        let out = check_one(ctx, owner, &name).await;
-        {
-            let mut m = lock(&meta_store);
-            if let Some(mut meta) = m.get(&name) {
-                meta.last_check = Some(out.record.clone());
-                // The github expiry date is filled in only when the user left it empty.
-                if meta.expires_at.is_none() {
-                    meta.expires_at = out.expires_at;
-                }
-                m.upsert(meta)
-                    .and_then(|()| m.record(&name, HistoryKind::Checked, &out.record.message))
-                    .map_err(|e| e.to_string())?;
-            }
+        let _op = ctx.ops.lock().await;
+        if lock(&meta_store).get(&name).is_none() {
+            continue;
         }
-        results.push((name.to_string(), out.record));
+        let out = check_one(ctx, owner, &name).await;
+        let record = match save_check(&meta_store, &name, &out) {
+            Ok(()) => out.record,
+            Err(_) => CheckRecord {
+                at: Utc::now(),
+                status: CheckStatus::Error,
+                message: "could not save check result".into(),
+            },
+        };
+        results.push((name.to_string(), record));
     }
     Ok(Response::Checked(results))
 }

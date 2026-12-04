@@ -252,7 +252,8 @@ pub fn send_checked(
 
 fn read_timeout_for(req: &Request) -> Duration {
     match req {
-        Request::Check { .. } => CHECK_READ_TIMEOUT,
+        // Add and Rotate run a key check too, and may wait behind other changes.
+        Request::Check { .. } | Request::Add { .. } | Request::Rotate { .. } => CHECK_READ_TIMEOUT,
         _ => READ_TIMEOUT,
     }
 }
@@ -364,6 +365,23 @@ mod tests {
         );
         assert!(CHECK_READ_TIMEOUT >= Duration::from_secs(600));
         assert_eq!(read_timeout_for(&Request::List), READ_TIMEOUT);
+        // Add and Rotate run a key check and may queue behind other changes.
+        let add = Request::Add {
+            name: "openai/prod".into(),
+            secret: Zeroizing::new("sk-x".to_string()),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+            expires_at: None,
+            memo: String::new(),
+            skip_check: false,
+        };
+        assert_eq!(read_timeout_for(&add), CHECK_READ_TIMEOUT);
+        let rotate = Request::Rotate {
+            name: "openai/prod".into(),
+            secret: Zeroizing::new("sk-y".to_string()),
+            expires_at: None,
+            skip_check: false,
+        };
+        assert_eq!(read_timeout_for(&rotate), CHECK_READ_TIMEOUT);
     }
 
     #[test]

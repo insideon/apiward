@@ -1811,3 +1811,139 @@ async fn stats_days_out_of_range() {
     ));
     h.stop().await;
 }
+
+// ---- Check all ----
+
+/// Restores a directory's mode on drop, so a failed assertion does not leave it read-only.
+struct ModeGuard {
+    dir: PathBuf,
+    mode: u32,
+}
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// Makes `dir` read-only until the guard drops. `None` when running as root,
+/// which ignores the mode.
+fn read_only(dir: PathBuf) -> Option<ModeGuard> {
+    if current_uid() == 0 {
+        eprintln!("skipped: root ignores directory permissions");
+        return None;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    Some(ModeGuard { dir, mode: 0o700 })
+}
+
+/// Any key check answers 200 after `delay`.
+async fn mount_slow_check(up: &MockServer, delay: std::time::Duration) {
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_delay(delay))
+        .mount(up)
+        .await;
+}
+
+fn check_all() -> Request {
+    Request::Check { name: None }
+}
+
+#[tokio::test]
+async fn check_all_continues_after_one_save_failure() {
+    let up = MockServer::start().await;
+    mount_check(&up, 200).await;
+    let h = start(&up.uri()).await;
+    assert_eq!(h.call(add("openai/a", KEY, true)).await, Response::Ok);
+    assert_eq!(h.call(add("openai/b", KEY, true)).await, Response::Ok);
+
+    let user_dir = h.dir.join(format!("data/users/{}", current_uid()));
+    let Some(guard) = read_only(user_dir) else {
+        return;
+    };
+    let resp = h.call(check_all()).await;
+    drop(guard);
+
+    let Response::Checked(results) = resp else {
+        panic!("{resp:?}")
+    };
+    let names: Vec<&str> = results.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["openai/a", "openai/b"]);
+    for (_, r) in &results {
+        assert_eq!(r.status, CheckStatus::Error);
+        assert_eq!(r.message, "could not save check result");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn check_all_skips_key_removed_midway() {
+    let up = MockServer::start().await;
+    mount_slow_check(&up, std::time::Duration::from_secs(2)).await;
+    let h = Arc::new(start(&up.uri()).await);
+    assert_eq!(h.call(add("openai/a", KEY, true)).await, Response::Ok);
+    assert_eq!(h.call(add("openai/b", KEY, true)).await, Response::Ok);
+
+    let checker = {
+        let h = h.clone();
+        tokio::spawn(async move { h.call(check_all()).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // openai/a is being checked; openai/b is not reached yet.
+    assert_eq!(
+        h.call(remove("openai/b")).await,
+        Response::Removed { projects: vec![] }
+    );
+
+    let resp = checker.await.unwrap();
+    let Response::Checked(results) = resp else {
+        panic!("{resp:?}")
+    };
+    let names: Vec<&str> = results.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["openai/a"]);
+    assert_eq!(results[0].1.status, CheckStatus::Ok);
+    Arc::try_unwrap(h).ok().unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn check_all_does_not_block_other_requests() {
+    let up = MockServer::start().await;
+    mount_slow_check(&up, std::time::Duration::from_secs(2)).await;
+    let h = Arc::new(start(&up.uri()).await);
+    for n in ["openai/a", "openai/b", "openai/c"] {
+        assert_eq!(h.call(add(n, KEY, true)).await, Response::Ok);
+    }
+
+    let checker = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let resp = h.call(check_all()).await;
+            (resp, std::time::Instant::now())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let list = tokio::time::timeout(std::time::Duration::from_secs(1), h.call(Request::List))
+        .await
+        .expect("List answered within 1 s");
+    assert!(
+        matches!(list, Response::Keys(ref k) if k.len() == 3),
+        "{list:?}"
+    );
+
+    // A state-changing request waits for at most one key's check, not the whole run.
+    let edited = h
+        .call(edit("openai/c", None, ExpiryEdit::Keep, Some("x")))
+        .await;
+    let edited_at = std::time::Instant::now();
+    assert_eq!(edited, Response::Ok);
+
+    let (resp, checked_at) = checker.await.unwrap();
+    assert!(
+        matches!(resp, Response::Checked(ref r) if r.len() == 3),
+        "{resp:?}"
+    );
+    assert!(edited_at < checked_at, "Edit waited for the whole check");
+    Arc::try_unwrap(h).ok().unwrap().stop().await;
+}
