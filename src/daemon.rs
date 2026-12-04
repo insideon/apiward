@@ -447,6 +447,7 @@ async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
             expires_at,
             memo,
         } => edit(ctx, owner, &name, issued_at, expires_at, memo).await,
+        Request::Remove { name } => remove(ctx, owner, &name).await,
         Request::Log {
             key,
             project,
@@ -676,6 +677,33 @@ async fn rotate(
         });
     }
     Ok(Response::Ok)
+}
+
+/// Revokes all tokens, deletes the value, then the metadata. A failure stops at that step
+/// without undoing the earlier ones: losing the tokens first is the safe order.
+/// `.env` files are not touched; the response lists the projects that may still hold a placeholder.
+async fn remove(ctx: &Ctx, owner: u32, name: &str) -> Outcome {
+    let _op = ctx.ops.lock().await;
+    let name = registered(ctx, owner, name)?;
+    let meta_store = ctx.meta(owner)?;
+
+    let projects = ctx
+        .tokens
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .revoke_all_for_key(owner, &name)
+        .map_err(|e| e.to_string())?;
+
+    let secrets = ctx.secrets.clone();
+    let key = name.clone();
+    match tokio::task::spawn_blocking(move || secrets.delete(owner, &key)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("could not delete key: {e}")),
+        Err(_) => return Err("could not delete key".into()),
+    }
+
+    lock(&meta_store).remove(&name).map_err(|e| e.to_string())?;
+    Ok(Response::Removed { projects })
 }
 
 /// Clears `old_key_pending`. Recorded once: an already-cleared flag changes nothing.

@@ -1595,3 +1595,158 @@ fn edit_wire_format() {
         r#"{"Set":"2027-01-01"}"#
     );
 }
+
+fn remove(name: &str) -> Request {
+    Request::Remove { name: name.into() }
+}
+
+async fn status_via(h: &Harness, token: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("{}/openai/v1/echo", h.proxy_base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn remove_revokes_tokens_and_lists_projects() {
+    let up = MockServer::start().await;
+    mount_echo(&up).await;
+    let h = start(&up.uri()).await;
+    let name = KeyName::parse("openai/prod").unwrap();
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    let mut tokens = vec![];
+    for p in ["/p/zeta", "/p/alpha"] {
+        let Response::Linked { token, .. } = h
+            .call(Request::Link {
+                name: "openai/prod".into(),
+                project: p.into(),
+            })
+            .await
+        else {
+            panic!()
+        };
+        tokens.push(token);
+    }
+    assert_eq!(status_via(&h, &tokens[0]).await, 200);
+
+    let r = h.call(remove("openai/prod")).await;
+    assert_eq!(
+        r,
+        Response::Removed {
+            projects: vec!["/p/alpha".into(), "/p/zeta".into()]
+        }
+    );
+    for t in &tokens {
+        assert_eq!(status_via(&h, t).await, 401);
+    }
+    assert!(
+        h.secrets
+            .get(apiward::platform::current_uid(), &name)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
+    // The name is free again.
+    assert_eq!(h.call(add("openai/prod", NEW, true)).await, Response::Ok);
+    // Removing a key whose tokens were already revoked reports no projects.
+    link_token(&h, "openai/prod").await;
+    h.call(Request::Unlink {
+        name: "openai/prod".into(),
+        project: "/p/app".into(),
+    })
+    .await;
+    assert_eq!(
+        h.call(remove("openai/prod")).await,
+        Response::Removed { projects: vec![] }
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn remove_keeps_other_owner_and_other_keys() {
+    let up = MockServer::start().await;
+    let foreign = current_uid() + 1000;
+    let theirs = KeyName::parse("openai/prod").unwrap();
+    let foreign_token = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let ft = foreign_token.clone();
+    let h = start_with(&up.uri(), me(0), |paths, secrets| {
+        secrets.set(foreign, &theirs, "sk-foreign-9999").unwrap();
+        apiward::paths::ensure_dir(&paths.data_dir).unwrap();
+        let mut tokens = TokenStore::open(&paths.data_dir).unwrap();
+        *ft.lock().unwrap() = tokens
+            .issue(foreign, &theirs, Path::new("/p/foreign"))
+            .unwrap()
+            .token;
+        std::fs::create_dir_all(paths.user_dir(foreign)).unwrap();
+        let mut meta = MetaStore::open(&paths.user_dir(foreign)).unwrap();
+        meta.upsert(apiward::model::KeyMeta {
+            name: theirs.clone(),
+            issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            expires_at: None,
+            memo: "foreign".into(),
+            hint: "9999".into(),
+            usages: vec![],
+            history: vec![],
+            last_check: None,
+            old_key_pending: false,
+        })
+        .unwrap();
+    })
+    .await;
+    assert_eq!(h.call(add("openai/prod", OLD, true)).await, Response::Ok);
+    assert_eq!(h.call(add("openai/other", NEW, true)).await, Response::Ok);
+    let other_token = {
+        let Response::Linked { token, .. } = h
+            .call(Request::Link {
+                name: "openai/other".into(),
+                project: "/p/other".into(),
+            })
+            .await
+        else {
+            panic!()
+        };
+        token
+    };
+    h.call(Request::Link {
+        name: "openai/prod".into(),
+        project: "/p/mine".into(),
+    })
+    .await;
+
+    assert_eq!(
+        h.call(remove("openai/prod")).await,
+        Response::Removed {
+            projects: vec!["/p/mine".into()]
+        }
+    );
+    // The other key of this owner stays, with its token and value.
+    let Response::Keys(keys) = h.call(Request::List).await else {
+        panic!()
+    };
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].name.to_string(), "openai/other");
+    assert!(
+        h.secrets
+            .get(current_uid(), &KeyName::parse("openai/other").unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(status_via(&h, &other_token).await, 401);
+    // The foreign owner's key of the same name stays.
+    assert!(h.secrets.get(foreign, &theirs).unwrap().is_some());
+    let foreign_token = foreign_token.lock().unwrap().clone();
+    assert_ne!(status_via(&h, &foreign_token).await, 401);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn remove_unknown_key_is_refused() {
+    let h = start("http://127.0.0.1:1").await;
+    let e = err_of(h.call(remove("openai/none")).await);
+    assert!(e.contains("not registered"), "{e}");
+    h.stop().await;
+}

@@ -75,6 +75,21 @@ impl MetaStore {
         self.commit(next)
     }
 
+    /// Removes the key's metadata. Returns false if it was not registered.
+    pub fn remove(&mut self, name: &KeyName) -> Result<bool> {
+        let next: Vec<KeyMeta> = self
+            .keys
+            .iter()
+            .filter(|k| &k.name != name)
+            .cloned()
+            .collect();
+        if next.len() == self.keys.len() {
+            return Ok(false);
+        }
+        self.commit(next)?;
+        Ok(true)
+    }
+
     pub fn record(&mut self, name: &KeyName, kind: HistoryKind, detail: &str) -> Result<()> {
         self.modify(name, |k| {
             k.history.push(HistoryEvent {
@@ -187,6 +202,23 @@ mod tests {
         let s2 = MetaStore::open(&d).unwrap();
         let names: Vec<String> = s2.list().iter().map(|k| k.name.to_string()).collect();
         assert_eq!(names, ["github/ci", "openai/prod"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn meta_store_remove() {
+        let d = tmp("remove");
+        let mut s = MetaStore::open(&d).unwrap();
+        s.upsert(meta("openai/prod")).unwrap();
+        s.upsert(meta("openai/dev")).unwrap();
+        let n = KeyName::parse("openai/prod").unwrap();
+        assert!(s.remove(&n).unwrap());
+        assert!(!s.remove(&n).unwrap());
+        assert!(s.get(&n).is_none());
+        assert_eq!(s.list().len(), 1);
+        let s2 = MetaStore::open(&d).unwrap();
+        assert_eq!(s2.list().len(), 1);
+        assert!(s2.get(&n).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

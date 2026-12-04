@@ -86,6 +86,10 @@ pub enum Request {
         expires_at: ExpiryEdit,
         memo: Option<String>,
     },
+    /// Revokes all of the key's placeholder tokens, deletes the value and the metadata.
+    Remove {
+        name: String,
+    },
 }
 
 /// `secret` is never printed.
@@ -159,6 +163,7 @@ impl fmt::Debug for Request {
                 .field("expires_at", expires_at)
                 .field("memo", memo)
                 .finish(),
+            Request::Remove { name } => f.debug_struct("Remove").field("name", name).finish(),
         }
     }
 }
@@ -189,6 +194,10 @@ pub enum Response {
         port: u16,
     },
     Unlinked(bool),
+    /// Projects whose tokens were revoked; their `.env` files may still hold the placeholder.
+    Removed {
+        projects: Vec<PathBuf>,
+    },
     Calls(Vec<CallRecord>),
     Error {
         message: String,

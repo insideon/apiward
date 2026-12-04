@@ -127,6 +127,24 @@ impl TokenStore {
         Ok(true)
     }
 
+    /// Revokes every token of the key for this owner with one save.
+    /// Returns the projects they were issued for, sorted and without duplicates.
+    pub fn revoke_all_for_key(&mut self, owner: u32, key: &KeyName) -> Result<Vec<PathBuf>> {
+        let (gone, next): (Vec<TokenBinding>, Vec<TokenBinding>) = self
+            .bindings
+            .iter()
+            .cloned()
+            .partition(|b| b.owner == owner && &b.key == key);
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.commit(next)?;
+        let mut projects: Vec<PathBuf> = gone.into_iter().map(|b| b.project).collect();
+        projects.sort();
+        projects.dedup();
+        Ok(projects)
+    }
+
     pub fn for_key(&self, owner: u32, key: &KeyName) -> Vec<TokenBinding> {
         self.bindings
             .iter()
@@ -216,6 +234,28 @@ mod tests {
         let store2 = TokenStore::open(&d).unwrap();
         assert!(store2.lookup(&a.token).is_none());
         assert_eq!(store2.for_key(OWNER, &k()).len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn revoke_all_for_key_only_that_owner() {
+        let d = tmp("revoke-all");
+        let mut store = TokenStore::open(&d).unwrap();
+        let other_key = KeyName::parse("openai/other").unwrap();
+        let a = store.issue(OWNER, &k(), Path::new("/q")).unwrap();
+        let b = store.issue(OWNER, &k(), Path::new("/p")).unwrap();
+        let keep_key = store.issue(OWNER, &other_key, Path::new("/p")).unwrap();
+        let keep_owner = store.issue(OWNER + 1, &k(), Path::new("/p")).unwrap();
+        let gone = store.revoke_all_for_key(OWNER, &k()).unwrap();
+        assert_eq!(gone, vec![PathBuf::from("/p"), PathBuf::from("/q")]);
+        assert!(store.lookup(&a.token).is_none());
+        assert!(store.lookup(&b.token).is_none());
+        assert!(store.lookup(&keep_key.token).is_some());
+        assert!(store.lookup(&keep_owner.token).is_some());
+        assert!(store.revoke_all_for_key(OWNER, &k()).unwrap().is_empty());
+        let store2 = TokenStore::open(&d).unwrap();
+        assert!(store2.lookup(&a.token).is_none());
+        assert!(store2.lookup(&keep_owner.token).is_some());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
