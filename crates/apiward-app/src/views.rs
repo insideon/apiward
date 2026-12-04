@@ -141,6 +141,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expiring_soon_boundary() {
+        let today = d("2026-12-04");
+        let in_14 = meta("openai/a", Some("2026-12-18"), Some(CheckStatus::Ok));
+        assert_eq!(
+            key_status(&in_14, today),
+            KeyStatus::ExpiringSoon { days: 14 }
+        );
+        let in_15 = meta("openai/b", Some("2026-12-19"), Some(CheckStatus::Ok));
+        assert_eq!(key_status(&in_15, today), KeyStatus::Ok);
+    }
+
+    #[test]
     fn key_view_fields() {
         let mut m = meta("anthropic/prod", Some("2026-12-24"), Some(CheckStatus::Ok));
         m.usages = vec![

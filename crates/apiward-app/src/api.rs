@@ -135,6 +135,12 @@ mod tests {
             "no such key: openai/x"
         );
 
+        let fake = FakeDaemon::new(vec![Err(ClientError::WrongPeer)]);
+        assert_eq!(
+            list_keys(&fake, d("2026-12-04")).unwrap_err(),
+            "Refusing to talk to the apiward socket: it is not owned by _apiward. Something may be impersonating apiward."
+        );
+
         let fake = FakeDaemon::new(vec![Err(ClientError::NotRunning)]);
         assert_eq!(
             stats(&fake, 7).unwrap_err(),

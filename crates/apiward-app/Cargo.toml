@@ -21,3 +21,9 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+
+[features]
+# Release builds serve the bundled ui/dist through the custom protocol and never
+# load devUrl. The Tauri CLI's dev command turns default features off.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

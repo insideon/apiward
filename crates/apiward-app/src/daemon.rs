@@ -20,7 +20,7 @@ impl Daemon for SocketDaemon {
 /// Records each request (as JSON) and answers with the queued replies in order.
 #[cfg(test)]
 pub struct FakeDaemon {
-    pub requests: std::sync::Mutex<Vec<serde_json::Value>>,
+    requests: std::sync::Mutex<Vec<serde_json::Value>>,
     replies: std::sync::Mutex<std::collections::VecDeque<Result<Response, ClientError>>>,
 }
 

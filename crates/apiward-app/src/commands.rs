@@ -1,4 +1,8 @@
 //! Thin `#[tauri::command]` wrappers over `api`. Read-only for now.
+//!
+//! Every command is an `async fn` that runs its body with `blocking`
+//! (`spawn_blocking`): a socket call can wait 30 s and `Check` up to 10 min,
+//! which must neither freeze the UI thread nor tie up an async runtime worker.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,27 +21,45 @@ fn today() -> chrono::NaiveDate {
     Local::now().date_naive()
 }
 
-#[tauri::command]
-pub fn list_keys(daemon: State<'_, Arc<dyn Daemon>>) -> Result<Vec<KeyView>, String> {
-    api::list_keys(daemon.inner().as_ref(), today())
+/// Runs a daemon call on the blocking thread pool.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("internal error: {e}"))?
 }
 
 #[tauri::command]
-pub fn show_key(daemon: State<'_, Arc<dyn Daemon>>, name: String) -> Result<KeyDetail, String> {
-    api::show_key(daemon.inner().as_ref(), &name, today())
+pub async fn list_keys(daemon: State<'_, Arc<dyn Daemon>>) -> Result<Vec<KeyView>, String> {
+    let d = Arc::clone(&daemon);
+    blocking(move || api::list_keys(d.as_ref(), today())).await
 }
 
 #[tauri::command]
-pub fn call_log(
+pub async fn show_key(
+    daemon: State<'_, Arc<dyn Daemon>>,
+    name: String,
+) -> Result<KeyDetail, String> {
+    let d = Arc::clone(&daemon);
+    blocking(move || api::show_key(d.as_ref(), &name, today())).await
+}
+
+#[tauri::command]
+pub async fn call_log(
     daemon: State<'_, Arc<dyn Daemon>>,
     key: Option<String>,
     project: Option<PathBuf>,
     limit: usize,
 ) -> Result<Vec<CallRecord>, String> {
-    api::call_log(daemon.inner().as_ref(), key, project, limit)
+    let d = Arc::clone(&daemon);
+    blocking(move || api::call_log(d.as_ref(), key, project, limit)).await
 }
 
 #[tauri::command]
-pub fn stats(daemon: State<'_, Arc<dyn Daemon>>, days: u32) -> Result<Vec<KeyStats>, String> {
-    api::stats(daemon.inner().as_ref(), days)
+pub async fn stats(daemon: State<'_, Arc<dyn Daemon>>, days: u32) -> Result<Vec<KeyStats>, String> {
+    let d = Arc::clone(&daemon);
+    blocking(move || api::stats(d.as_ref(), days)).await
 }

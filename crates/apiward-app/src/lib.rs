@@ -2,6 +2,9 @@
 //! below and `core:default`; every daemon request goes through
 //! `apiward_core::client`, which checks the socket peer first.
 
+#[cfg(all(not(debug_assertions), not(feature = "custom-protocol")))]
+compile_error!("release builds of apiward-app must enable the custom-protocol feature");
+
 pub mod api;
 pub mod commands;
 pub mod daemon;
