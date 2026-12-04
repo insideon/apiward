@@ -69,7 +69,7 @@ pub enum DaemonError {
         #[source]
         source: io::Error,
     },
-    #[error("socket directory does not exist ({0}); run `sudo aw install`")]
+    #[error("socket directory does not exist ({0}); run `sudo apiward-daemon install`")]
     RunDirMissing(PathBuf),
     #[error("daemon is already running ({0})")]
     AlreadyRunning(PathBuf),

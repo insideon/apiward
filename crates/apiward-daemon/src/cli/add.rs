@@ -4,17 +4,17 @@ use zeroize::Zeroizing;
 use super::{CliResult, call, prompt_line};
 use crate::ipc::Request;
 use crate::model::{KeyName, hint_of};
-use crate::platform::macos_install::BINARY_PATH;
+use crate::platform::macos_install::OLD_BINARY_PATH;
 use crate::{clipboard, services};
 
 /// Warning for an `aw` that is not the root-owned installed copy.
 pub const NOT_INSTALLED_COPY: &str = "warning: this aw is not the installed copy (/usr/local/libexec/apiward/aw); anything that can replace it can capture the key you type";
 
-/// The warning to print when `exe` (canonicalized) is not `BINARY_PATH`, or
+/// The warning to print when `exe` (canonicalized) is not `OLD_BINARY_PATH`, or
 /// could not be determined.
 pub fn installed_copy_warning(exe: Option<&std::path::Path>) -> Option<&'static str> {
     match exe {
-        Some(p) if p == std::path::Path::new(BINARY_PATH) => None,
+        Some(p) if p == std::path::Path::new(OLD_BINARY_PATH) => None,
         _ => Some(NOT_INSTALLED_COPY),
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "apiward-core"
+version.workspace = true
+edition.workspace = true
+
+# Shared by the daemon and the menu bar app: no server, HTTP client, async
+# runtime, crypto or CLI dependencies here.
+[dependencies]
+chrono.workspace = true
+http.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

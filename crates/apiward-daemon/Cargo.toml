@@ -1,0 +1,44 @@
+[package]
+name = "apiward-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+apiward-core.workspace = true
+chrono.workspace = true
+http.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true
+zeroize.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+comfy-table.workspace = true
+nix.workspace = true
+chacha20poly1305.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+wiremock.workspace = true
+
+# The daemon: install, uninstall and (launchd only) run.
+[[bin]]
+name = "apiward-daemon"
+path = "src/main.rs"
+
+# Temporary: the user commands until the menu bar app replaces them.
+[[bin]]
+name = "aw"
+path = "src/bin/aw.rs"

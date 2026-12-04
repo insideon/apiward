@@ -2,7 +2,6 @@
 
 pub mod add;
 pub mod check;
-pub mod install;
 pub mod link;
 pub mod list;
 pub mod log;
@@ -77,26 +76,6 @@ pub enum Command {
         #[arg(short = 'n', default_value_t = 50)]
         n: usize,
     },
-    /// Install the system daemon (run with sudo; also upgrades)
-    Install,
-    /// Stop and remove the system daemon (run with sudo)
-    Uninstall {
-        /// Also delete all data (stored keys), the socket folder and the _apiward account
-        #[arg(long)]
-        purge: bool,
-    },
-    /// Manage the daemon (internal: launchd runs `aw daemon run`)
-    #[command(hide = true)]
-    Daemon {
-        #[command(subcommand)]
-        action: DaemonCmd,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum DaemonCmd {
-    /// Run the proxy and management socket (stop with Ctrl-C); the port comes from config.toml
-    Run,
 }
 
 /// Uid the daemon must run as. Debug builds with `APIWARD_TEST_SOCKET` expect the
@@ -119,7 +98,7 @@ fn plist_installed() -> bool {
     if paths::client_socket_override().is_some() {
         return true;
     }
-    std::fs::symlink_metadata(platform::macos_install::PLIST_PATH).is_ok()
+    std::fs::symlink_metadata(platform::macos::DAEMON_PLIST).is_ok()
 }
 
 /// An unreachable socket without the launchd plist means apiward was
@@ -169,34 +148,7 @@ pub fn run(cli: Cli) -> CliResult {
         } => link::run_link(&name, &env_file, host, yes),
         Command::Unlink { name, env_file } => link::run_unlink(&name, &env_file),
         Command::Log { key, project, n } => log::run(key, project, n),
-        Command::Install => install::run_install(),
-        Command::Uninstall { purge } => install::run_uninstall(purge),
-        Command::Daemon {
-            action: DaemonCmd::Run,
-        } => run_daemon(),
     }
-}
-
-fn run_daemon() -> CliResult {
-    let service_uid = platform::lookup_uid(platform::service_account())
-        .ok()
-        .flatten();
-    if service_uid != Some(platform::current_uid()) {
-        return Err(
-            "aw daemon run must be started by launchd as _apiward. Use `sudo aw install`.".into(),
-        );
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start runtime: {e}"))?;
-    let daemon = crate::daemon::Daemon::system().map_err(|e| e.to_string())?;
-    println!(
-        "proxy 127.0.0.1:{} · socket {}",
-        daemon.port(),
-        daemon.socket_path().display()
-    );
-    rt.block_on(daemon.run()).map_err(|e| e.to_string())
 }
 
 /// Binary entry point. Returns the exit code.

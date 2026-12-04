@@ -1,5 +1,5 @@
 //! `Runner` that really changes the system (std::process / std::fs). Used by
-//! `aw install` / `aw uninstall`, which run as root.
+//! `apiward-daemon install` / `uninstall`, which run as root.
 
 use std::fs;
 use std::io::{self, Write};

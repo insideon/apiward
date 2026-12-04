@@ -4,13 +4,13 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use apiward::calllog::CallLog;
-use apiward::model::KeyName;
-use apiward::proxy::{self, ProxyState};
-use apiward::ratelimit::RateLimiter;
-use apiward::secret_store::{MemoryStore, SecretStore};
-use apiward::services::builtin;
-use apiward::tokens::TokenStore;
+use apiward_daemon::calllog::CallLog;
+use apiward_daemon::model::KeyName;
+use apiward_daemon::proxy::{self, ProxyState};
+use apiward_daemon::ratelimit::RateLimiter;
+use apiward_daemon::secret_store::{MemoryStore, SecretStore};
+use apiward_daemon::services::builtin;
+use apiward_daemon::tokens::TokenStore;
 use url::Url;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -48,12 +48,16 @@ async fn ambient_proxy_env_is_ignored() {
     let key = KeyName::parse("openai/prod").unwrap();
     let mut tokens = TokenStore::open(&dir).unwrap();
     let token = tokens
-        .issue(apiward::platform::current_uid(), &key, Path::new("/p"))
+        .issue(
+            apiward_daemon::platform::current_uid(),
+            &key,
+            Path::new("/p"),
+        )
         .unwrap()
         .token;
     let secrets = MemoryStore::default();
     secrets
-        .set(apiward::platform::current_uid(), &key, "sk-real")
+        .set(apiward_daemon::platform::current_uid(), &key, "sk-real")
         .unwrap();
     let upstream = Url::parse(&up.uri()).unwrap();
     let state = ProxyState {
@@ -63,7 +67,7 @@ async fn ambient_proxy_env_is_ignored() {
         log: Arc::new(CallLog::open(&dir).unwrap()),
         services: Arc::new(move |id: &str| builtin(id).map(|s| s.with_upstream(upstream.clone()))),
         http: proxy::http_client(),
-        allowed_uids: vec![apiward::platform::current_uid()].into(),
+        allowed_uids: vec![apiward_daemon::platform::current_uid()].into(),
         refused_log: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

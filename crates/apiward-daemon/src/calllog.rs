@@ -1,3 +1,5 @@
+//! The call log file store: append with rotation, streaming filtered reads.
+
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -6,33 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CallRecord {
-    pub at: DateTime<Utc>,
-    /// OS uid of the token owner.
-    pub owner: u32,
-    pub token: String,
-    pub key: String,
-    pub project: PathBuf,
-    pub method: String,
-    pub path: String,
-    pub status: u16,
-    pub elapsed_ms: u64,
-    /// The proxy refused the request itself (never forwarded). Lines written before
-    /// this field existed read as `false`.
-    #[serde(default)]
-    pub refused: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct LogFilter {
-    /// Only this owner's records are returned.
-    pub owner: u32,
-    pub key: Option<String>,
-    pub project: Option<PathBuf>,
-}
+pub use apiward_core::calllog::{CallRecord, LogFilter};
 
 /// Default size limit of one log file; with two rotated files the log stays under about 30 MB.
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -61,7 +38,7 @@ impl CallLog {
     }
 
     pub fn open_with_limit(dir: &Path, max_bytes: u64) -> io::Result<Self> {
-        crate::paths::ensure_dir(dir)?;
+        apiward_core::paths::ensure_dir(dir)?;
         let path = dir.join("calls.jsonl");
         let file = open_append(&path, false)?;
         Ok(Self {

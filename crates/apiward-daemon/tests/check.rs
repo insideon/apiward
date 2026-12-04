@@ -1,19 +1,19 @@
-use apiward::check::check_key;
-use apiward::model::CheckStatus;
-use apiward::proxy::http_client;
-use apiward::services::builtin;
+use apiward_daemon::check::check_key;
+use apiward_daemon::model::CheckStatus;
+use apiward_daemon::proxy::http_client;
+use apiward_daemon::services::builtin;
 use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn svc(id: &str, server: &MockServer) -> apiward::services::ServiceDef {
+fn svc(id: &str, server: &MockServer) -> apiward_daemon::services::ServiceDef {
     builtin(id)
         .unwrap()
         .with_upstream(Url::parse(&server.uri()).unwrap())
 }
 
 /// A service pointing at a port (1) nobody listens on.
-fn dead_svc() -> apiward::services::ServiceDef {
+fn dead_svc() -> apiward_daemon::services::ServiceDef {
     builtin("openai")
         .unwrap()
         .with_upstream(Url::parse("http://127.0.0.1:1/").unwrap())

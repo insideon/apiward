@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use apiward::calllog::{CallLog, CallRecord};
-use apiward::config::DaemonConfig;
-use apiward::daemon::{Daemon, DaemonHandle};
-use apiward::ipc::{self, ExpiryEdit, IpcError, Request, Response};
-use apiward::meta_store::MetaStore;
-use apiward::model::{CheckStatus, HistoryKind, KeyName, Usage};
-use apiward::paths::DaemonPaths;
-use apiward::platform::current_uid;
-use apiward::proxy::ServiceLookup;
-use apiward::secret_store::{MemoryStore, SecretStore};
-use apiward::services::builtin;
-use apiward::stats::ProjectCount;
-use apiward::tokens::TokenStore;
+use apiward_daemon::calllog::{CallLog, CallRecord};
+use apiward_daemon::config::DaemonConfig;
+use apiward_daemon::daemon::{Daemon, DaemonHandle};
+use apiward_daemon::ipc::{self, ExpiryEdit, IpcError, Request, Response};
+use apiward_daemon::meta_store::MetaStore;
+use apiward_daemon::model::{CheckStatus, HistoryKind, KeyName, Usage};
+use apiward_daemon::paths::DaemonPaths;
+use apiward_daemon::platform::current_uid;
+use apiward_daemon::proxy::ServiceLookup;
+use apiward_daemon::secret_store::{MemoryStore, SecretStore};
+use apiward_daemon::services::builtin;
+use apiward_daemon::stats::ProjectCount;
+use apiward_daemon::tokens::TokenStore;
 use chrono::NaiveDate;
 use url::Url;
 use wiremock::matchers::{header, method, path};
@@ -44,7 +44,7 @@ impl Harness {
     async fn call(&self, req: Request) -> Response {
         let sock = self.sock();
         tokio::task::spawn_blocking(move || {
-            ipc::send_checked(&sock, Some(apiward::platform::current_uid()), &req)
+            ipc::send_checked(&sock, Some(apiward_daemon::platform::current_uid()), &req)
         })
         .await
         .unwrap()
@@ -180,7 +180,7 @@ async fn add_then_list_shows_meta_without_secret() {
     let name = KeyName::parse("openai/prod").unwrap();
     assert_eq!(
         h.secrets
-            .get(apiward::platform::current_uid(), &name)
+            .get(apiward_daemon::platform::current_uid(), &name)
             .unwrap()
             .unwrap()
             .as_str(),
@@ -234,7 +234,7 @@ async fn add_rejects_failing_key() {
     let name = KeyName::parse("openai/prod").unwrap();
     assert!(
         h.secrets
-            .get(apiward::platform::current_uid(), &name)
+            .get(apiward_daemon::platform::current_uid(), &name)
             .unwrap()
             .is_none()
     );
@@ -554,7 +554,11 @@ async fn socket_is_0666_and_peer_checked() {
     // Anyone may connect, but the peer uid decides: the current user is allowed.
     let s = sock.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        ipc::send_checked(&s, Some(apiward::platform::current_uid()), &Request::List)
+        ipc::send_checked(
+            &s,
+            Some(apiward_daemon::platform::current_uid()),
+            &Request::List,
+        )
     })
     .await
     .unwrap()
@@ -582,7 +586,7 @@ async fn missing_run_dir_fails_startup() {
     .await;
     let err = r.err().expect("startup must fail without run_dir");
     assert!(
-        matches!(err, apiward::daemon::DaemonError::RunDirMissing(_)),
+        matches!(err, apiward_daemon::daemon::DaemonError::RunDirMissing(_)),
         "{err:?}"
     );
     assert!(err.to_string().contains("socket directory"), "{err}");
@@ -719,14 +723,14 @@ async fn log_and_list_are_scoped_to_peer() {
     let theirs = KeyName::parse("openai/theirs").unwrap();
     let h = start_with(&up.uri(), me(0), |paths, secrets| {
         secrets.set(foreign, &theirs, "sk-foreign-9999").unwrap();
-        apiward::paths::ensure_dir(&paths.data_dir).unwrap();
+        apiward_daemon::paths::ensure_dir(&paths.data_dir).unwrap();
         let mut tokens = TokenStore::open(&paths.data_dir).unwrap();
         tokens
             .issue(foreign, &theirs, Path::new("/p/foreign"))
             .unwrap();
         std::fs::create_dir_all(paths.user_dir(foreign)).unwrap();
         let mut meta = MetaStore::open(&paths.user_dir(foreign)).unwrap();
-        meta.upsert(apiward::model::KeyMeta {
+        meta.upsert(apiward_daemon::model::KeyMeta {
             name: theirs.clone(),
             issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
             expires_at: None,
@@ -869,7 +873,7 @@ async fn stale_socket_is_replaced() {
     let resp = tokio::task::spawn_blocking(move || {
         ipc::send_checked(
             &sock,
-            Some(apiward::platform::current_uid()),
+            Some(apiward_daemon::platform::current_uid()),
             &Request::List,
         )
     })
@@ -923,7 +927,7 @@ fn send_reports_daemon_not_running() {
     assert!(matches!(
         ipc::send_checked(
             missing,
-            Some(apiward::platform::current_uid()),
+            Some(apiward_daemon::platform::current_uid()),
             &Request::List
         ),
         Err(IpcError::DaemonNotRunning)
@@ -934,7 +938,11 @@ fn send_reports_daemon_not_running() {
     let p = dir.join("aw.sock");
     drop(std::os::unix::net::UnixListener::bind(&p).unwrap());
     assert!(matches!(
-        ipc::send_checked(&p, Some(apiward::platform::current_uid()), &Request::List),
+        ipc::send_checked(
+            &p,
+            Some(apiward_daemon::platform::current_uid()),
+            &Request::List
+        ),
         Err(IpcError::DaemonNotRunning)
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -956,7 +964,7 @@ async fn second_daemon_on_same_home_is_refused() {
     .await;
     assert!(matches!(
         second.err(),
-        Some(apiward::daemon::DaemonError::AlreadyRunning(_))
+        Some(apiward_daemon::daemon::DaemonError::AlreadyRunning(_))
     ));
     // The first daemon keeps working
     assert_eq!(h.call(Request::List).await, Response::Keys(vec![]));
@@ -1000,7 +1008,7 @@ async fn port_in_use_fails_without_leaving_socket() {
     .await;
     assert!(matches!(
         r.err(),
-        Some(apiward::daemon::DaemonError::Bind { .. })
+        Some(apiward_daemon::daemon::DaemonError::Bind { .. })
     ));
     assert!(!dir.join("run/aw.sock").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1022,7 +1030,7 @@ async fn unprobeable_socket_path_is_not_removed() {
     .await;
     assert!(matches!(
         r.err(),
-        Some(apiward::daemon::DaemonError::Socket { .. })
+        Some(apiward_daemon::daemon::DaemonError::Socket { .. })
     ));
     assert!(dir.join("run/aw.sock").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1101,7 +1109,7 @@ async fn proxied_key(h: &Harness, token: &str) -> String {
         .unwrap()
 }
 
-async fn show_meta(h: &Harness, name: &str) -> apiward::model::KeyMeta {
+async fn show_meta(h: &Harness, name: &str) -> apiward_daemon::model::KeyMeta {
     let resp = h.call(Request::Show { name: name.into() }).await;
     let Response::Key { meta, .. } = resp else {
         panic!("{resp:?}")
@@ -1234,7 +1242,7 @@ impl SecretStore for FailingSetStore {
         &self,
         owner: u32,
         name: &KeyName,
-    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward::secret_store::StoreError> {
+    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward_daemon::secret_store::StoreError> {
         self.inner.get(owner, name)
     }
     fn set(
@@ -1242,15 +1250,19 @@ impl SecretStore for FailingSetStore {
         owner: u32,
         name: &KeyName,
         value: &str,
-    ) -> Result<(), apiward::secret_store::StoreError> {
+    ) -> Result<(), apiward_daemon::secret_store::StoreError> {
         if self.sets.fetch_add(1, Ordering::SeqCst) >= self.ok_sets {
-            return Err(apiward::secret_store::StoreError::Io(
+            return Err(apiward_daemon::secret_store::StoreError::Io(
                 std::io::Error::other("disk full"),
             ));
         }
         self.inner.set(owner, name, value)
     }
-    fn delete(&self, owner: u32, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
+    fn delete(
+        &self,
+        owner: u32,
+        name: &KeyName,
+    ) -> Result<(), apiward_daemon::secret_store::StoreError> {
         self.inner.delete(owner, name)
     }
 }
@@ -1413,7 +1425,7 @@ fn edit(
     }
 }
 
-fn edited_details(meta: &apiward::model::KeyMeta) -> Vec<String> {
+fn edited_details(meta: &apiward_daemon::model::KeyMeta) -> Vec<String> {
     meta.history
         .iter()
         .filter(|e| e.kind == HistoryKind::Edited)
@@ -1583,7 +1595,7 @@ fn seed_key(
     secrets.set(current_uid(), &name, OLD).unwrap();
     std::fs::create_dir_all(paths.user_dir(current_uid())).unwrap();
     let mut meta = MetaStore::open(&paths.user_dir(current_uid())).unwrap();
-    meta.upsert(apiward::model::KeyMeta {
+    meta.upsert(apiward_daemon::model::KeyMeta {
         name,
         issued_at,
         expires_at,
@@ -1777,7 +1789,7 @@ async fn remove_revokes_tokens_and_lists_projects() {
     }
     assert!(
         h.secrets
-            .get(apiward::platform::current_uid(), &name)
+            .get(apiward_daemon::platform::current_uid(), &name)
             .unwrap()
             .is_none()
     );
@@ -1843,7 +1855,7 @@ async fn remove_keeps_other_owner_and_other_keys() {
     let ft = foreign_token.clone();
     let h = start_with(&up.uri(), me(0), |paths, secrets| {
         secrets.set(foreign, &theirs, "sk-foreign-9999").unwrap();
-        apiward::paths::ensure_dir(&paths.data_dir).unwrap();
+        apiward_daemon::paths::ensure_dir(&paths.data_dir).unwrap();
         let mut tokens = TokenStore::open(&paths.data_dir).unwrap();
         *ft.lock().unwrap() = tokens
             .issue(foreign, &theirs, Path::new("/p/foreign"))
@@ -1851,7 +1863,7 @@ async fn remove_keeps_other_owner_and_other_keys() {
             .token;
         std::fs::create_dir_all(paths.user_dir(foreign)).unwrap();
         let mut meta = MetaStore::open(&paths.user_dir(foreign)).unwrap();
-        meta.upsert(apiward::model::KeyMeta {
+        meta.upsert(apiward_daemon::model::KeyMeta {
             name: theirs.clone(),
             issued_at: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
             expires_at: None,

@@ -4,6 +4,9 @@ use std::io;
 
 use crate::paths::DaemonPaths;
 
+/// launchd plist of the system daemon; its presence means apiward is installed.
+pub const DAEMON_PLIST: &str = "/Library/LaunchDaemons/dev.apiward.daemon.plist";
+
 /// Fixed system locations of the daemon's data and runtime directories.
 pub fn system_paths() -> DaemonPaths {
     DaemonPaths {

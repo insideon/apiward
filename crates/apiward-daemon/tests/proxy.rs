@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use apiward::calllog::CallLog;
-use apiward::model::KeyName;
-use apiward::proxy::{self, ProxyState};
-use apiward::ratelimit::RateLimiter;
-use apiward::secret_store::{MemoryStore, SecretStore};
-use apiward::services::builtin;
-use apiward::tokens::TokenStore;
+use apiward_daemon::calllog::CallLog;
+use apiward_daemon::model::KeyName;
+use apiward_daemon::proxy::{self, ProxyState};
+use apiward_daemon::ratelimit::RateLimiter;
+use apiward_daemon::secret_store::{MemoryStore, SecretStore};
+use apiward_daemon::services::builtin;
+use apiward_daemon::tokens::TokenStore;
 use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -27,7 +27,7 @@ impl SecretStore for CountingStore {
         &self,
         owner: u32,
         name: &KeyName,
-    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward::secret_store::StoreError> {
+    ) -> Result<Option<zeroize::Zeroizing<String>>, apiward_daemon::secret_store::StoreError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(owner, name)
     }
@@ -36,10 +36,14 @@ impl SecretStore for CountingStore {
         owner: u32,
         name: &KeyName,
         value: &str,
-    ) -> Result<(), apiward::secret_store::StoreError> {
+    ) -> Result<(), apiward_daemon::secret_store::StoreError> {
         self.inner.set(owner, name, value)
     }
-    fn delete(&self, owner: u32, name: &KeyName) -> Result<(), apiward::secret_store::StoreError> {
+    fn delete(
+        &self,
+        owner: u32,
+        name: &KeyName,
+    ) -> Result<(), apiward_daemon::secret_store::StoreError> {
         self.inner.delete(owner, name)
     }
 }
@@ -80,12 +84,16 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
     let openai = KeyName::parse("openai/prod").unwrap();
     let anthropic = KeyName::parse("anthropic/x").unwrap();
     let openai_token = tokens
-        .issue(apiward::platform::current_uid(), &openai, Path::new("/p"))
+        .issue(
+            apiward_daemon::platform::current_uid(),
+            &openai,
+            Path::new("/p"),
+        )
         .unwrap()
         .token;
     let anthropic_token = tokens
         .issue(
-            apiward::platform::current_uid(),
+            apiward_daemon::platform::current_uid(),
             &anthropic,
             Path::new("/p"),
         )
@@ -93,12 +101,20 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         .token;
     let github = KeyName::parse("github/x").unwrap();
     let github_token = tokens
-        .issue(apiward::platform::current_uid(), &github, Path::new("/p"))
+        .issue(
+            apiward_daemon::platform::current_uid(),
+            &github,
+            Path::new("/p"),
+        )
         .unwrap()
         .token;
     let gone = KeyName::parse("openai/gone").unwrap();
     let gone_token = tokens
-        .issue(apiward::platform::current_uid(), &gone, Path::new("/p"))
+        .issue(
+            apiward_daemon::platform::current_uid(),
+            &gone,
+            Path::new("/p"),
+        )
         .unwrap()
         .token;
 
@@ -108,13 +124,17 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
         gets: secret_gets.clone(),
     };
     secrets
-        .set(apiward::platform::current_uid(), &openai, KEY)
+        .set(apiward_daemon::platform::current_uid(), &openai, KEY)
         .unwrap();
     secrets
-        .set(apiward::platform::current_uid(), &anthropic, "sk-ant-real")
+        .set(
+            apiward_daemon::platform::current_uid(),
+            &anthropic,
+            "sk-ant-real",
+        )
         .unwrap();
     secrets
-        .set(apiward::platform::current_uid(), &github, "ghp_real")
+        .set(apiward_daemon::platform::current_uid(), &github, "ghp_real")
         .unwrap();
 
     let upstream = Url::parse(upstream).unwrap();
@@ -133,7 +153,7 @@ async fn start(upstream: &str, limiter: RateLimiter) -> Harness {
             })
         }),
         http: proxy::http_client(),
-        allowed_uids: vec![apiward::platform::current_uid()].into(),
+        allowed_uids: vec![apiward_daemon::platform::current_uid()].into(),
         refused_log: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -729,7 +749,7 @@ async fn owners_are_isolated() {
     let dir = tmp_dir();
     let name = KeyName::parse("openai/prod").unwrap();
     // Owners differ from the test process's uid, so the result cannot come from current_uid().
-    let me = apiward::platform::current_uid();
+    let me = apiward_daemon::platform::current_uid();
     let owner = me.wrapping_add(1000);
     let secrets = MemoryStore::default();
     secrets.set(owner, &name, "sk-owner-main").unwrap();
@@ -789,7 +809,7 @@ async fn tokens_of_owners_no_longer_allowed_are_refused() {
 
     let dir = tmp_dir();
     let name = KeyName::parse("openai/prod").unwrap();
-    let me = apiward::platform::current_uid();
+    let me = apiward_daemon::platform::current_uid();
     // `removed` held a token, then was taken out of allowed_uids.
     let removed = me.wrapping_add(1000);
     let gets = Arc::new(AtomicUsize::new(0));
@@ -883,7 +903,7 @@ async fn rate_limited_requests_are_logged() {
     assert_eq!(recs[1]["method"], "GET");
     assert_eq!(recs[1]["path"], "/v1/models");
     assert_eq!(recs[1]["project"], "/p");
-    assert_eq!(recs[1]["owner"], apiward::platform::current_uid());
+    assert_eq!(recs[1]["owner"], apiward_daemon::platform::current_uid());
     let text = std::fs::read_to_string(h.dir.join("calls.jsonl")).unwrap();
     assert!(!text.contains("QUERY-SECRET"), "{text}");
     assert!(!text.contains(h.openai_token.as_str()), "{text}");

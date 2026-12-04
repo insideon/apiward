@@ -81,9 +81,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "apiward"
+name = "apiward-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "http",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "apiward-daemon"
+version = "0.1.0"
+dependencies = [
+ "apiward-core",
  "assert_cmd",
  "axum",
  "bytes",

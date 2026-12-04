@@ -1,4 +1,4 @@
-//! `aw install` / `aw uninstall` on macOS, modelled as data.
+//! `apiward-daemon install` / `uninstall` on macOS, modelled as data.
 //!
 //! The pure functions here decide *what* to do (`install_steps`, `uninstall_steps`)
 //! and `execute` runs the resulting `Step`s through a `Runner`. The real runner
@@ -15,17 +15,17 @@ use crate::platform::{service_account, system_paths};
 /// launchd label of the daemon.
 pub const LABEL: &str = "dev.apiward.daemon";
 /// launchd plist location.
-pub const PLIST_PATH: &str = "/Library/LaunchDaemons/dev.apiward.daemon.plist";
+pub const PLIST_PATH: &str = apiward_core::platform::macos::DAEMON_PLIST;
 /// Parent of the binary folder; created (root:wheel 0755) only if missing.
 pub const LIBEXEC_DIR: &str = "/usr/local/libexec";
 /// Folder holding the daemon binary.
 pub const BINARY_DIR: &str = "/usr/local/libexec/apiward";
 /// Installed daemon binary.
-pub const BINARY_PATH: &str = "/usr/local/libexec/apiward/aw";
-/// Folder for the `aw` command on PATH; created (root:wheel 0755) only if missing.
-pub const BIN_DIR: &str = "/usr/local/bin";
-/// Root-owned symlink to `BINARY_PATH`, so `aw` on PATH is the installed copy.
-pub const LINK_PATH: &str = "/usr/local/bin/aw";
+pub const BINARY_PATH: &str = "/usr/local/libexec/apiward/apiward-daemon";
+/// Binary of older installs (one `aw` for everything); removed on install and uninstall.
+pub const OLD_BINARY_PATH: &str = "/usr/local/libexec/apiward/aw";
+/// Symlink older installs put on PATH; removed only if it still points to `OLD_BINARY_PATH`.
+pub const OLD_LINK_PATH: &str = "/usr/local/bin/aw";
 /// Folder holding the daemon log; must be root-only.
 pub const LOG_DIR: &str = "/Library/Logs";
 /// Daemon stderr log.
@@ -34,7 +34,7 @@ pub const LOG_PATH: &str = "/Library/Logs/apiward.log";
 pub const DSCL: &str = "/usr/bin/dscl";
 pub const LAUNCHCTL: &str = "/bin/launchctl";
 pub const INSTALL: &str = "/usr/bin/install";
-/// How long `aw install` waits for the daemon socket.
+/// How long install waits for the daemon socket.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval between socket checks while waiting.
 /// How long install waits for launchd to finish removing the old daemon.
@@ -57,7 +57,7 @@ pub enum InstallError {
     #[error("{what}: {source}")]
     Io { what: String, source: io::Error },
     #[error(
-        "{} already exists and is not a symlink to {}; apiward never replaces another tool. Move it away, then run sudo aw install again",
+        "{} already exists and is not a symlink to {}; apiward never replaces another tool. Move it away, then run sudo apiward-daemon install again",
         path.display(),
         target.display()
     )]
@@ -69,7 +69,7 @@ pub enum InstallError {
     )]
     SocketTimeout { path: PathBuf, timeout: Duration },
     #[error(
-        "the old daemon did not stop within {} seconds (`{check}` still succeeds); run sudo aw install again",
+        "the old daemon did not stop within {} seconds (`{check}` still succeeds); run sudo apiward-daemon install again",
         timeout.as_secs()
     )]
     UnloadTimeout { check: Cmd, timeout: Duration },
@@ -165,7 +165,7 @@ pub struct Account {
     pub create_group: bool,
 }
 
-/// launchd plist that runs `binary daemon run` as `_apiward`.
+/// launchd plist that runs `binary run` as `_apiward`.
 pub fn launchd_plist(binary: &Path) -> String {
     let account = service_account();
     format!(
@@ -178,7 +178,6 @@ pub fn launchd_plist(binary: &Path) -> String {
 	<key>ProgramArguments</key>
 	<array>
 		<string>{binary}</string>
-		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>UserName</key>
@@ -324,23 +323,26 @@ fn bootout_if_loaded() -> [Step; 2] {
     ]
 }
 
-fn link_step() -> (PathBuf, PathBuf) {
-    (LINK_PATH.into(), BINARY_PATH.into())
+/// Removes what older installs left: the `aw` link on PATH (only if it is
+/// still ours) and the old binary.
+fn remove_old_aw() -> [Step; 2] {
+    [
+        Step::RemoveSymlink {
+            path: OLD_LINK_PATH.into(),
+            target: OLD_BINARY_PATH.into(),
+        },
+        Step::Remove(OLD_BINARY_PATH.into()),
+    ]
 }
 
-/// Steps for `aw install` (also used to upgrade: data is kept).
+/// Steps for `apiward-daemon install` (also used to upgrade: data is kept).
 pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonConfig) -> Vec<Step> {
     let paths = system_paths();
     let group_rec = format!("/Groups/{}", service_account());
     let user_rec = format!("/Users/{}", service_account());
     let uid = account.uid.to_string();
     let gid = account.gid.to_string();
-    let (link, link_target) = link_step();
-    // Refuse before changing anything if `aw` on PATH belongs to another tool.
-    let mut steps = vec![Step::CheckLinkFree {
-        path: link.clone(),
-        target: link_target.clone(),
-    }];
+    let mut steps = Vec::new();
 
     if account.create_group {
         steps.push(dscl_create(&group_rec, None));
@@ -389,19 +391,6 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
             &["-m", "0755", "-o", "root", "-g", "wheel", &src, BINARY_PATH],
         )));
     }
-    // `aw` on PATH -> the installed copy, so the key prompt runs root-owned code.
-    steps.push(Step::EnsureDir {
-        path: BIN_DIR.into(),
-        mode: 0o755,
-        owner: ROOT,
-        group: WHEEL,
-        fix_existing: false,
-    });
-    steps.push(Step::CheckRootOnly(BIN_DIR.into()));
-    steps.push(Step::Symlink {
-        path: link,
-        target: link_target,
-    });
 
     steps.push(Step::EnsureDir {
         path: paths.data_dir.clone(),
@@ -439,6 +428,8 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         group: WHEEL,
     });
     steps.extend(bootout_if_loaded());
+    // Only once the old daemon is gone, so a failed install leaves it runnable.
+    steps.extend(remove_old_aw());
     steps.push(Step::Run(Cmd::new(
         LAUNCHCTL,
         &["bootstrap", "system", PLIST_PATH],
@@ -450,14 +441,13 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
     steps
 }
 
-/// Steps for `aw uninstall`; `purge` also deletes data, socket folder, log and account.
+/// Steps for `apiward-daemon uninstall`; `purge` also deletes data, socket folder, log and account.
 pub fn uninstall_steps(purge: bool) -> Vec<Step> {
     let paths = system_paths();
-    let (link, target) = link_step();
     let mut steps = Vec::from(bootout_if_loaded());
+    steps.push(Step::Remove(PLIST_PATH.into()));
+    steps.extend(remove_old_aw());
     steps.extend([
-        Step::Remove(PLIST_PATH.into()),
-        Step::RemoveSymlink { path: link, target },
         Step::Remove(BINARY_DIR.into()),
         // A stale socket would make the CLI say "not running" instead of "not installed".
         Step::Remove(paths.socket()),
@@ -652,11 +642,15 @@ mod tests {
 
     #[test]
     fn plist_has_user_and_program() {
-        let x = launchd_plist(Path::new("/usr/local/libexec/apiward/aw"));
+        let x = launchd_plist(Path::new("/usr/local/libexec/apiward/apiward-daemon"));
         assert!(x.starts_with("<?xml"));
         assert!(x.contains("<key>Label</key>\n\t<string>dev.apiward.daemon</string>"));
         assert!(x.contains(
-            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/libexec/apiward/aw</string>\n\t\t<string>daemon</string>\n\t\t<string>run</string>\n\t</array>"
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
+        ));
+        assert!(!x.contains("<string>daemon</string>"));
+        assert!(x.contains(
+            "<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
         ));
         assert!(x.contains("<key>UserName</key>\n\t<string>_apiward</string>"));
         assert!(x.contains("<key>GroupName</key>\n\t<string>_apiward</string>"));
@@ -838,13 +832,6 @@ mod tests {
         run(DSCL, &a)
     }
 
-    fn link_check() -> Step {
-        Step::CheckLinkFree {
-            path: p("/usr/local/bin/aw"),
-            target: p(BINARY_PATH),
-        }
-    }
-
     fn tail_steps(uid: u32, gid: u32, config: &str) -> Vec<Step> {
         let paths = system_paths();
         vec![
@@ -874,22 +861,10 @@ mod tests {
                     "root",
                     "-g",
                     "wheel",
-                    "/tmp/build/aw",
+                    "/tmp/build/apiward-daemon",
                     BINARY_PATH,
                 ],
             ),
-            Step::EnsureDir {
-                path: p("/usr/local/bin"),
-                mode: 0o755,
-                owner: 0,
-                group: 0,
-                fix_existing: false,
-            },
-            Step::CheckRootOnly(p("/usr/local/bin")),
-            Step::Symlink {
-                path: p("/usr/local/bin/aw"),
-                target: p(BINARY_PATH),
-            },
             Step::EnsureDir {
                 path: paths.data_dir.clone(),
                 mode: 0o700,
@@ -933,6 +908,11 @@ mod tests {
                 check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
                 timeout: Duration::from_secs(10),
             },
+            Step::RemoveSymlink {
+                path: p("/usr/local/bin/aw"),
+                target: p("/usr/local/libexec/apiward/aw"),
+            },
+            Step::Remove(p("/usr/local/libexec/apiward/aw")),
             run(LAUNCHCTL, &["bootstrap", "system", PLIST_PATH]),
             Step::WaitForSocket {
                 path: paths.socket(),
@@ -953,7 +933,7 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
+        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
         let pos = |want: &Step| steps.iter().position(|s| s == want);
         let checked = |path: &Path| pos(&Step::CheckRootOnly(path.to_path_buf()));
         for (i, s) in steps.iter().enumerate() {
@@ -977,14 +957,6 @@ mod tests {
             .position(|s| matches!(s, Step::Run(c) if c.program == INSTALL))
             .unwrap();
         assert!(checked(Path::new(BINARY_PATH)).unwrap() < copy);
-        // The link is made after the binary it points to exists.
-        let link = steps
-            .iter()
-            .position(|s| matches!(s, Step::Symlink { .. }))
-            .unwrap();
-        assert!(copy < link);
-        // A conflicting `aw` stops the install before anything changes.
-        assert_eq!(steps[0], link_check());
     }
 
     #[test]
@@ -999,9 +971,8 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
+        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
         let mut expected = vec![
-            link_check(),
             dscl(&["-create", "/Groups/_apiward"]),
             dscl(&["-create", "/Groups/_apiward", "PrimaryGroupID", "300"]),
             dscl(&["-create", "/Users/_apiward"]),
@@ -1023,6 +994,50 @@ mod tests {
     }
 
     #[test]
+    fn install_steps_use_daemon_binary() {
+        let account = Account {
+            uid: 300,
+            gid: 300,
+            create_user: false,
+            create_group: false,
+        };
+        let config = DaemonConfig {
+            allowed_uids: vec![501],
+            port: 7777,
+        };
+        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let plist = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::WriteFile { path, contents, .. } if path == Path::new(PLIST_PATH) => {
+                    Some(contents.clone())
+                }
+                _ => None,
+            })
+            .expect("plist is written");
+        assert!(plist.contains(
+            "<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
+        ));
+        // `aw` on PATH is no longer created or checked.
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::CheckLinkFree { .. } | Step::Symlink { .. }))
+        );
+        // The old `aw` link and binary go before the new daemon starts.
+        let pos = |want: &Step| steps.iter().position(|s| s == want);
+        let bootstrap = pos(&run(LAUNCHCTL, &["bootstrap", "system", PLIST_PATH])).unwrap();
+        let unlink = pos(&Step::RemoveSymlink {
+            path: p("/usr/local/bin/aw"),
+            target: p("/usr/local/libexec/apiward/aw"),
+        })
+        .expect("old aw link removed");
+        let remove =
+            pos(&Step::Remove(p("/usr/local/libexec/apiward/aw"))).expect("old aw binary removed");
+        assert!(unlink < bootstrap && remove < bootstrap);
+    }
+
+    #[test]
     fn install_steps_reuse_account_and_upgrade() {
         // Existing account: no dscl; existing config keeps its port.
         let account = Account {
@@ -1035,13 +1050,8 @@ mod tests {
             allowed_uids: vec![502, 501],
             port: 8080,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
-        let mut expected = vec![link_check()];
-        expected.extend(tail_steps(
-            310,
-            311,
-            "allowed_uids = [502, 501]\nport = 8080\n",
-        ));
+        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let expected = tail_steps(310, 311, "allowed_uids = [502, 501]\nport = 8080\n");
         assert_eq!(steps, expected);
 
         // Running the installed binary itself: nothing to copy.
@@ -1066,10 +1076,9 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/aw"), &config);
+        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
         assert!(!steps.contains(&dscl(&["-create", "/Groups/_apiward"])));
-        assert_eq!(steps[0], link_check());
-        assert_eq!(steps[1], dscl(&["-create", "/Users/_apiward"]));
+        assert_eq!(steps[0], dscl(&["-create", "/Users/_apiward"]));
         assert!(steps.contains(&dscl(&[
             "-create",
             "/Users/_apiward",
@@ -1093,8 +1102,9 @@ mod tests {
             Step::Remove(p(PLIST_PATH)),
             Step::RemoveSymlink {
                 path: p("/usr/local/bin/aw"),
-                target: p(BINARY_PATH),
+                target: p("/usr/local/libexec/apiward/aw"),
             },
+            Step::Remove(p("/usr/local/libexec/apiward/aw")),
             Step::Remove(p(BINARY_DIR)),
             Step::Remove(p("/Library/Application Support/apiward-run/aw.sock")),
         ];
@@ -1363,12 +1373,18 @@ mod tests {
         assert_eq!(r.log.len(), 10);
     }
 
+    const LINK: &str = "/usr/local/bin/aw";
+    const LINK_TARGET: &str = "/usr/local/libexec/apiward/aw";
+
     fn link_steps() -> Vec<Step> {
         vec![
-            link_check(),
+            Step::CheckLinkFree {
+                path: p(LINK),
+                target: p(LINK_TARGET),
+            },
             Step::Symlink {
-                path: p(LINK_PATH),
-                target: p(BINARY_PATH),
+                path: p(LINK),
+                target: p(LINK_TARGET),
             },
         ]
     }
@@ -1396,7 +1412,7 @@ mod tests {
             Some(p("/usr/local/libexec/./apiward/aw")), // not byte-exact
         ] {
             let mut r = FakeRunner::default();
-            r.links.insert(p(LINK_PATH), existing.clone());
+            r.links.insert(p(LINK), existing.clone());
             // Checked first: the install stops before any later step runs.
             let mut steps = link_steps();
             steps.push(Step::Remove(p("/x")));
@@ -1404,30 +1420,30 @@ mod tests {
             assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
             assert_eq!(
                 err.to_string(),
-                "/usr/local/bin/aw already exists and is not a symlink to /usr/local/libexec/apiward/aw; apiward never replaces another tool. Move it away, then run sudo aw install again"
+                "/usr/local/bin/aw already exists and is not a symlink to /usr/local/libexec/apiward/aw; apiward never replaces another tool. Move it away, then run sudo apiward-daemon install again"
             );
             assert!(r.log.is_empty(), "{existing:?}: {:?}", r.log);
             // The Symlink step refuses on its own too (no CheckLinkFree before it).
             let err = execute(&link_steps()[1..], &mut r).unwrap_err();
             assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
-            assert_eq!(r.links[&p(LINK_PATH)], existing);
+            assert_eq!(r.links[&p(LINK)], existing);
         }
     }
 
     #[test]
     fn uninstall_removes_only_the_exact_symlink() {
         let steps = vec![Step::RemoveSymlink {
-            path: p(LINK_PATH),
-            target: p(BINARY_PATH),
+            path: p(LINK),
+            target: p(LINK_TARGET),
         }];
         let mut r = FakeRunner::default();
-        r.links.insert(p(LINK_PATH), Some(p(BINARY_PATH)));
+        r.links.insert(p(LINK), Some(p(LINK_TARGET)));
         execute(&steps, &mut r).unwrap();
         assert_eq!(r.log, vec!["rm /usr/local/bin/aw"]);
 
         for other in [None, Some(p("/opt/homebrew/bin/aw"))] {
             let mut r = FakeRunner::default();
-            r.links.insert(p(LINK_PATH), other);
+            r.links.insert(p(LINK), other);
             execute(&steps, &mut r).unwrap();
             assert!(r.log.is_empty(), "{:?}", r.log);
         }

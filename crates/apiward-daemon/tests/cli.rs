@@ -54,23 +54,59 @@ fn unknown_service_is_a_clean_error() {
 }
 
 #[test]
-fn daemon_run_is_hidden_from_help() {
+fn aw_keeps_only_user_commands() {
     let d = tempfile::tempdir().unwrap();
     let out = aw(d.path()).arg("--help").assert().success();
     let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
-    assert!(text.contains("install"), "{text}");
+    for cmd in ["add", "list", "show", "check", "link", "unlink", "log"] {
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with(cmd)),
+            "{cmd}: {text}"
+        );
+    }
+    for gone in ["install", "uninstall", "daemon"] {
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with(gone)),
+            "{gone}: {text}"
+        );
+        aw(d.path()).arg(gone).assert().code(2);
+    }
+}
+
+/// The daemon binary: `install`, `uninstall [--purge]` and a hidden `run`.
+fn daemon_bin() -> Command {
+    Command::cargo_bin("apiward-daemon").unwrap()
+}
+
+#[test]
+fn daemon_run_is_hidden_from_help() {
+    let out = daemon_bin().arg("--help").assert().success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(
-        !text.lines().any(|l| l.trim_start().starts_with("daemon")),
+        text.lines().any(|l| l.trim_start().starts_with("install")),
         "{text}"
     );
-    assert!(!text.contains("Manage the daemon"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.trim_start().starts_with("uninstall")),
+        "{text}"
+    );
+    assert!(
+        !text.lines().any(|l| l.trim_start().starts_with("run")),
+        "{text}"
+    );
+    let out = daemon_bin()
+        .args(["uninstall", "--help"])
+        .assert()
+        .success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("--purge"), "{text}");
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn install_refuses_debug_build() {
-    let d = tempfile::tempdir().unwrap();
-    aw(d.path())
+    daemon_bin()
         .arg("install")
         .assert()
         .code(1)

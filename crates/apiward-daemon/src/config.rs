@@ -15,7 +15,7 @@ fn default_port() -> u16 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("apiward is not installed. Run `sudo aw install`.")]
+    #[error("apiward is not installed. Run `sudo apiward-daemon install`.")]
     Missing,
     #[error("cannot read config.toml: {0}")]
     Io(io::Error),
@@ -94,7 +94,7 @@ mod tests {
         assert!(matches!(err, ConfigError::Missing));
         assert_eq!(
             err.to_string(),
-            "apiward is not installed. Run `sudo aw install`."
+            "apiward is not installed. Run `sudo apiward-daemon install`."
         );
     }
 

@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apiward::config::DaemonConfig;
-use apiward::daemon::{Daemon, shutdown_signal};
-use apiward::paths::DaemonPaths;
-use apiward::secret_store::MemoryStore;
-use apiward::services::builtin;
+use apiward_daemon::config::DaemonConfig;
+use apiward_daemon::daemon::{Daemon, shutdown_signal};
+use apiward_daemon::paths::DaemonPaths;
+use apiward_daemon::secret_store::MemoryStore;
+use apiward_daemon::services::builtin;
 
 #[tokio::test]
 async fn sigterm_shuts_down_and_removes_socket() {
@@ -18,7 +18,7 @@ async fn sigterm_shuts_down_and_removes_socket() {
         run_dir: root.path().join("run"),
     };
     let config = DaemonConfig {
-        allowed_uids: vec![apiward::platform::current_uid()],
+        allowed_uids: vec![apiward_daemon::platform::current_uid()],
         port: 0,
     };
     let daemon = Daemon::with_paths(
