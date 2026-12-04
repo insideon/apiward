@@ -379,7 +379,7 @@
   - `avg == 0`이면 `today >= 100`만 본다.
 - **호출 한도.** 오늘 `rate_limited_projects` 각 항목이 하나의 알림이다.
 - **순서.** Rejected, Expiry(단계 0, 1, 7, 14 순), RateLimited, Unusual. 키 이름순으로 정렬한다.
-- **묶기.** 3개를 넘으면 앞 2개와 `More{count: 나머지 수}`를 돌려준다. 호출자는 묶인 것을 포함한 모든 id를 기록한다. `pub fn ids(...)`를 따로 두거나 `due`가 `(Vec<Notice>, Vec<String>)`을 돌려준다. 후자를 고른다.
+- **묶기.** 3개를 넘으면 앞 2개와 `More{count: 나머지 수}`를 돌려준다. 호출자는 `due`가 돌려준 id를 묶인 것까지 전부 기록한다.
 - **문구.**
 
   | 알림 | 제목 | 본문 |
@@ -394,7 +394,7 @@
 
   - "day(s)"는 1이면 day, 아니면 days로 쓴다.
 - **`state.rs`**
-  - `Sent { ids: BTreeMap<String, NaiveDate> }`, `last_auto_check: Option<DateTime<Utc>>`, `last_notice_key: Option<(String, DateTime<Utc>)>`.
+  - `pub struct State { sent: Sent, last_auto_check: Option<DateTime<Utc>>, last_notice_key: Option<(String, DateTime<Utc>)>, welcomed: bool }`, `pub struct Sent { ids: BTreeMap<String, NaiveDate> }`. `State::load(path) -> State`, `State::save(&self, path) -> io::Result<()>`.
   - 파일은 앱 데이터 폴더의 `state.json`이고, `paths::write_atomic`으로 모드 0600으로 쓴다.
   - 읽기 실패나 형식 오류면 빈 상태로 시작한다.
   - `prune(today)`는 40일 넘은 id를 지운다.
@@ -581,7 +581,7 @@
 
 **Files:**
 - Create: `ui/src/pages/{Settings.svelte, Welcome.svelte}`
-- Modify: `state.rs` (`welcomed: bool`), commands `get_welcome`, `set_welcomed`
+- Modify: 명령 `get_welcome`, `set_welcomed` (`State.welcomed`는 Task 6에서 정의)
 
 **화면 (스펙 5.4의 7):**
 - **설정**
