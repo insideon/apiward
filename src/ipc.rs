@@ -25,6 +25,17 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum size of a response line (call history can be long).
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
+/// What an edit does to the expiry date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpiryEdit {
+    /// Leave the expiry date as it is.
+    #[default]
+    Keep,
+    /// Remove the expiry date.
+    Clear,
+    Set(NaiveDate),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -66,6 +77,14 @@ pub enum Request {
     /// The user revoked the pre-rotation key at the service.
     MarkOldKeyRevoked {
         name: String,
+    },
+    /// Changes dates and memo. `None` and `Keep` leave a field as it is.
+    Edit {
+        name: String,
+        issued_at: Option<NaiveDate>,
+        #[serde(default)]
+        expires_at: ExpiryEdit,
+        memo: Option<String>,
     },
 }
 
@@ -127,6 +146,18 @@ impl fmt::Debug for Request {
             Request::MarkOldKeyRevoked { name } => f
                 .debug_struct("MarkOldKeyRevoked")
                 .field("name", name)
+                .finish(),
+            Request::Edit {
+                name,
+                issued_at,
+                expires_at,
+                memo,
+            } => f
+                .debug_struct("Edit")
+                .field("name", name)
+                .field("issued_at", issued_at)
+                .field("expires_at", expires_at)
+                .field("memo", memo)
                 .finish(),
         }
     }

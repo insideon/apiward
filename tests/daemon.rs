@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use apiward::calllog::{CallLog, CallRecord};
 use apiward::config::DaemonConfig;
 use apiward::daemon::{Daemon, DaemonHandle};
-use apiward::ipc::{self, IpcError, Request, Response};
+use apiward::ipc::{self, ExpiryEdit, IpcError, Request, Response};
 use apiward::meta_store::MetaStore;
 use apiward::model::{CheckStatus, HistoryKind, KeyName, Usage};
 use apiward::paths::DaemonPaths;
@@ -1386,4 +1386,212 @@ async fn rotate_metadata_failure_restores_old_key() {
     assert_eq!(proxied_key(&h, &token).await, "old");
     assert_eq!(show_meta(&h, "openai/prod").await, before);
     h.stop().await;
+}
+
+// ---- Edit ----
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+}
+
+fn edit(
+    name: &str,
+    issued_at: Option<NaiveDate>,
+    expires_at: ExpiryEdit,
+    memo: Option<&str>,
+) -> Request {
+    Request::Edit {
+        name: name.into(),
+        issued_at,
+        expires_at,
+        memo: memo.map(String::from),
+    }
+}
+
+fn edited_details(meta: &apiward::model::KeyMeta) -> Vec<String> {
+    meta.history
+        .iter()
+        .filter(|e| e.kind == HistoryKind::Edited)
+        .map(|e| e.detail.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn edit_changes_only_given_fields() {
+    let h = start("http://127.0.0.1:1").await;
+    assert_eq!(h.call(add("openai/prod", KEY, true)).await, Response::Ok);
+    let resp = h
+        .call(edit(
+            "openai/prod",
+            Some(d(2026, 11, 1)),
+            ExpiryEdit::Set(d(2027, 1, 1)),
+            None,
+        ))
+        .await;
+    assert_eq!(resp, Response::Ok);
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.issued_at, d(2026, 11, 1));
+    assert_eq!(meta.expires_at, Some(d(2027, 1, 1)));
+    assert_eq!(meta.memo, "memo");
+    assert_eq!(edited_details(&meta), ["issued_at, expires_at"]);
+
+    // Memo only; dates stay.
+    assert_eq!(
+        h.call(edit(
+            "openai/prod",
+            None,
+            ExpiryEdit::Keep,
+            Some("new memo")
+        ))
+        .await,
+        Response::Ok
+    );
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.issued_at, d(2026, 11, 1));
+    assert_eq!(meta.expires_at, Some(d(2027, 1, 1)));
+    assert_eq!(meta.memo, "new memo");
+    assert_eq!(edited_details(&meta), ["issued_at, expires_at", "memo"]);
+
+    // Memo is counted in characters, not bytes.
+    let ok = "가".repeat(1000);
+    assert_eq!(
+        h.call(edit("openai/prod", None, ExpiryEdit::Keep, Some(&ok)))
+            .await,
+        Response::Ok
+    );
+    let long = "가".repeat(1001);
+    let e = err_of(
+        h.call(edit("openai/prod", None, ExpiryEdit::Keep, Some(&long)))
+            .await,
+    );
+    assert_eq!(e, "memo is too long (max 1000 characters)");
+    assert_eq!(show_meta(&h, "openai/prod").await.memo, ok);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn edit_clear_expiry() {
+    let h = start("http://127.0.0.1:1").await;
+    assert_eq!(h.call(add("openai/prod", KEY, true)).await, Response::Ok);
+    h.call(edit(
+        "openai/prod",
+        None,
+        ExpiryEdit::Set(d(2027, 1, 1)),
+        None,
+    ))
+    .await;
+    assert_eq!(
+        h.call(edit("openai/prod", None, ExpiryEdit::Clear, None))
+            .await,
+        Response::Ok
+    );
+    let meta = show_meta(&h, "openai/prod").await;
+    assert_eq!(meta.expires_at, None);
+    assert_eq!(edited_details(&meta), ["expires_at", "expires_at"]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn edit_no_change_records_nothing() {
+    let h = start("http://127.0.0.1:1").await;
+    assert_eq!(h.call(add("openai/prod", KEY, true)).await, Response::Ok);
+    let before = show_meta(&h, "openai/prod").await;
+    // Nothing given, and values equal to the current ones.
+    assert_eq!(
+        h.call(edit("openai/prod", None, ExpiryEdit::Keep, None))
+            .await,
+        Response::Ok
+    );
+    assert_eq!(
+        h.call(edit(
+            "openai/prod",
+            Some(before.issued_at),
+            ExpiryEdit::Clear,
+            Some("memo")
+        ))
+        .await,
+        Response::Ok
+    );
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn edit_rejects_issue_after_expiry() {
+    let h = start("http://127.0.0.1:1").await;
+    assert_eq!(h.call(add("openai/prod", KEY, true)).await, Response::Ok);
+    h.call(edit(
+        "openai/prod",
+        None,
+        ExpiryEdit::Set(d(2027, 1, 1)),
+        None,
+    ))
+    .await;
+    let before = show_meta(&h, "openai/prod").await;
+    let msg = "the issue date is after the expiry date";
+    // Issue date past the stored expiry.
+    let e = err_of(
+        h.call(edit(
+            "openai/prod",
+            Some(d(2027, 2, 1)),
+            ExpiryEdit::Keep,
+            None,
+        ))
+        .await,
+    );
+    assert_eq!(e, msg);
+    // Expiry before the stored issue date (2026-12-03).
+    let e = err_of(
+        h.call(edit(
+            "openai/prod",
+            None,
+            ExpiryEdit::Set(d(2026, 1, 1)),
+            None,
+        ))
+        .await,
+    );
+    assert_eq!(e, msg);
+    // Both given, inconsistent; memo is not applied either.
+    let e = err_of(
+        h.call(edit(
+            "openai/prod",
+            Some(d(2027, 5, 1)),
+            ExpiryEdit::Set(d(2027, 4, 1)),
+            Some("x"),
+        ))
+        .await,
+    );
+    assert_eq!(e, msg);
+    assert_eq!(show_meta(&h, "openai/prod").await, before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn edit_unknown_key_is_refused() {
+    let h = start("http://127.0.0.1:1").await;
+    let e = err_of(
+        h.call(edit("openai/none", None, ExpiryEdit::Keep, Some("x")))
+            .await,
+    );
+    assert!(e.contains("not registered"), "{e}");
+    h.stop().await;
+}
+
+#[test]
+fn edit_wire_format() {
+    let req: Request =
+        serde_json::from_str(r#"{"op":"edit","name":"openai/prod","issued_at":null,"memo":null}"#)
+            .unwrap();
+    let Request::Edit { expires_at, .. } = req else {
+        panic!()
+    };
+    assert_eq!(expires_at, ExpiryEdit::Keep);
+    assert_eq!(
+        serde_json::to_string(&ExpiryEdit::Clear).unwrap(),
+        "\"Clear\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ExpiryEdit::Set(d(2027, 1, 1))).unwrap(),
+        r#"{"Set":"2027-01-01"}"#
+    );
 }

@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::calllog::{CallLog, LogFilter};
 use crate::check::{CheckOutcome, check_key};
 use crate::config::{ConfigError, DaemonConfig, NOT_ALLOWED};
-use crate::ipc::{MAX_LINE, Request, Response, TokenBindingView};
+use crate::ipc::{ExpiryEdit, MAX_LINE, Request, Response, TokenBindingView};
 use crate::meta_store::{MetaStore, StoreError};
 use crate::model::{
     CheckRecord, CheckStatus, HistoryEvent, HistoryKind, KeyMeta, KeyName, Usage, hint_of,
@@ -441,6 +441,12 @@ async fn handle(ctx: &Ctx, owner: u32, req: Request) -> Response {
             skip_check,
         } => rotate(ctx, owner, &name, secret, expires_at, skip_check).await,
         Request::MarkOldKeyRevoked { name } => mark_old_key_revoked(ctx, owner, &name).await,
+        Request::Edit {
+            name,
+            issued_at,
+            expires_at,
+            memo,
+        } => edit(ctx, owner, &name, issued_at, expires_at, memo).await,
         Request::Log {
             key,
             project,
@@ -687,6 +693,67 @@ async fn mark_old_key_revoked(ctx: &Ctx, owner: u32, name: &str) -> Outcome {
         at: Utc::now(),
         kind: HistoryKind::OldKeyRevoked,
         detail: "old key revoked".into(),
+    });
+    m.upsert(meta).map_err(|e| e.to_string())?;
+    Ok(Response::Ok)
+}
+
+const MAX_MEMO_CHARS: usize = 1000;
+
+/// Changes dates and memo. Fields and history are saved in one write.
+async fn edit(
+    ctx: &Ctx,
+    owner: u32,
+    name: &str,
+    issued_at: Option<NaiveDate>,
+    expires_at: ExpiryEdit,
+    memo: Option<String>,
+) -> Outcome {
+    let _op = ctx.ops.lock().await;
+    let name = registered(ctx, owner, name)?;
+    if memo
+        .as_ref()
+        .is_some_and(|m| m.chars().count() > MAX_MEMO_CHARS)
+    {
+        return Err(format!(
+            "memo is too long (max {MAX_MEMO_CHARS} characters)"
+        ));
+    }
+    let meta_store = ctx.meta(owner)?;
+    let mut m = lock(&meta_store);
+    let mut meta = m.get(&name).ok_or_else(|| not_registered(&name))?;
+
+    let new_issued = issued_at.unwrap_or(meta.issued_at);
+    let new_expires = match expires_at {
+        ExpiryEdit::Keep => meta.expires_at,
+        ExpiryEdit::Clear => None,
+        ExpiryEdit::Set(d) => Some(d),
+    };
+    if new_expires.is_some_and(|e| new_issued > e) {
+        return Err("the issue date is after the expiry date".into());
+    }
+    let mut changed = Vec::new();
+    if new_issued != meta.issued_at {
+        changed.push("issued_at");
+    }
+    if new_expires != meta.expires_at {
+        changed.push("expires_at");
+    }
+    if memo.as_ref().is_some_and(|x| *x != meta.memo) {
+        changed.push("memo");
+    }
+    if changed.is_empty() {
+        return Ok(Response::Ok);
+    }
+    meta.issued_at = new_issued;
+    meta.expires_at = new_expires;
+    if let Some(x) = memo {
+        meta.memo = x;
+    }
+    meta.history.push(HistoryEvent {
+        at: Utc::now(),
+        kind: HistoryKind::Edited,
+        detail: changed.join(", "),
     });
     m.upsert(meta).map_err(|e| e.to_string())?;
     Ok(Response::Ok)
