@@ -1,6 +1,7 @@
-//! The apiward menu bar app. The webview only gets the read-only commands
-//! below and `core:default`; every daemon request goes through
-//! `apiward_core::client`, which checks the socket peer first.
+//! The apiward menu bar app. The webview gets the app commands below and no
+//! plugin permissions: the dialog and opener plugins are used from Rust only.
+//! Every daemon request goes through `apiward_core::client`, which checks the
+//! socket peer first.
 
 #[cfg(all(not(debug_assertions), not(feature = "custom-protocol")))]
 compile_error!("release builds of apiward-app must enable the custom-protocol feature");
@@ -54,11 +55,31 @@ pub fn run() {
     let daemon: Arc<dyn Daemon> = Arc::new(SocketDaemon);
     tauri::Builder::default()
         .manage(daemon)
+        // Rust-side only; capabilities grant the webview none of their commands.
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                // No injected script that opens clicked links.
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             commands::list_keys,
             commands::show_key,
             commands::call_log,
             commands::stats,
+            commands::add_key,
+            commands::rotate_key,
+            commands::mark_old_key_revoked,
+            commands::edit_key,
+            commands::remove_key,
+            commands::clean_env,
+            commands::check_keys,
+            commands::link_preview,
+            commands::link_project,
+            commands::unlink_project,
+            commands::pick_project_folder,
+            commands::open_issue_page,
         ])
         .setup(|app| {
             // Menu bar only: no Dock icon.

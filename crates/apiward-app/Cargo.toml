@@ -21,6 +21,12 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [features]
 # Release builds serve the bundled ui/dist through the custom protocol and never

@@ -1,14 +1,18 @@
-//! The read-only command bodies, testable against any `Daemon`. Errors are
+//! The command bodies, testable against any `Daemon`. Errors are
 //! the user-facing text of `ClientError`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use apiward_core::calllog::CallRecord;
-use apiward_core::ipc::{Request, Response, TokenBindingView};
-use apiward_core::model::KeyMeta;
+use apiward_core::ipc::{ExpiryEdit, Request, Response, TokenBindingView};
+use apiward_core::link::{base_url, env_path, host_for, preview_lines};
+use apiward_core::model::{CheckRecord, KeyMeta, KeyName, Usage};
+use apiward_core::services::{self, ServiceDef};
 use apiward_core::stats::KeyStats;
+use apiward_core::{clipboard, dotenv};
 use chrono::NaiveDate;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::daemon::Daemon;
 use crate::views::{self, KeyView};
@@ -78,13 +82,273 @@ pub fn stats(d: &dyn Daemon, days: u32) -> Result<Vec<KeyStats>, String> {
     }
 }
 
+/// The new key's fields. `secret` is wiped when the input is dropped.
+pub struct AddInput {
+    pub service: String,
+    pub label: String,
+    pub secret: Zeroizing<String>,
+    pub issued_at: NaiveDate,
+    pub expires_at: Option<NaiveDate>,
+    pub memo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RotateDone {
+    /// Projects linked to the key before the rotation (they keep their tokens).
+    pub projects: usize,
+}
+
+/// The placeholder token stays in Rust: it goes to the project's `.env`, never to the webview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkDone {
+    pub created: bool,
+}
+
+pub const INVALID_NAME: &str = "invalid name: use letters, digits, - and _";
+pub const UNKNOWN_SERVICE: &str = "unknown service";
+
+/// The key with surrounding whitespace removed, in a new wiped buffer.
+fn clean_secret(raw: &Zeroizing<String>) -> Result<Zeroizing<String>, String> {
+    let trimmed = Zeroizing::new(raw.trim().to_string());
+    if trimmed.is_empty() {
+        return Err("key is empty".into());
+    }
+    Ok(trimmed)
+}
+
+fn expect_ok(resp: Response) -> Result<(), String> {
+    match resp {
+        Response::Ok => Ok(()),
+        _ => Err(INVALID_RESPONSE.into()),
+    }
+}
+
+fn service_of(name: &str) -> Result<ServiceDef, String> {
+    let key = KeyName::parse(name).map_err(|_| INVALID_NAME.to_string())?;
+    services::builtin(&key.service).ok_or_else(|| UNKNOWN_SERVICE.to_string())
+}
+
+/// Registers a key. The clipboard is cleared afterwards if it still holds the
+/// key, whether or not the request succeeded.
+pub fn add_key(d: &dyn Daemon, input: AddInput) -> Result<(), String> {
+    let AddInput {
+        service,
+        label,
+        secret: raw,
+        issued_at,
+        expires_at,
+        memo,
+    } = input;
+    let result = send_add(d, &service, &label, &raw, issued_at, expires_at, memo);
+    clipboard::clear_if_equals(&raw);
+    result
+}
+
+fn send_add(
+    d: &dyn Daemon,
+    service: &str,
+    label: &str,
+    raw: &Zeroizing<String>,
+    issued_at: NaiveDate,
+    expires_at: Option<NaiveDate>,
+    memo: String,
+) -> Result<(), String> {
+    let name =
+        KeyName::parse(&format!("{service}/{label}")).map_err(|_| INVALID_NAME.to_string())?;
+    let req = Request::Add {
+        name: name.to_string(),
+        secret: clean_secret(raw)?,
+        issued_at,
+        expires_at,
+        memo,
+        skip_check: false,
+    };
+    // `req` (and the secret in it) is dropped and wiped when this returns.
+    expect_ok(request(d, &req)?)
+}
+
+/// Replaces a key's value. Counts the linked projects first, so the UI can say
+/// how many keep working. Clears the clipboard like `add_key`.
+pub fn rotate_key(
+    d: &dyn Daemon,
+    name: &str,
+    secret: Zeroizing<String>,
+    expires_at: Option<NaiveDate>,
+) -> Result<RotateDone, String> {
+    let result = send_rotate(d, name, &secret, expires_at);
+    clipboard::clear_if_equals(&secret);
+    result
+}
+
+fn send_rotate(
+    d: &dyn Daemon,
+    name: &str,
+    raw: &Zeroizing<String>,
+    expires_at: Option<NaiveDate>,
+) -> Result<RotateDone, String> {
+    let secret = clean_secret(raw)?;
+    let show = Request::Show {
+        name: name.to_string(),
+    };
+    let projects = match request(d, &show)? {
+        Response::Key { meta, .. } => meta
+            .usages
+            .iter()
+            .filter(|u| matches!(u, Usage::Project { .. }))
+            .count(),
+        _ => return Err(INVALID_RESPONSE.into()),
+    };
+    let req = Request::Rotate {
+        name: name.to_string(),
+        secret,
+        expires_at,
+        skip_check: false,
+    };
+    expect_ok(request(d, &req)?)?;
+    Ok(RotateDone { projects })
+}
+
+pub fn mark_old_key_revoked(d: &dyn Daemon, name: &str) -> Result<(), String> {
+    expect_ok(request(
+        d,
+        &Request::MarkOldKeyRevoked {
+            name: name.to_string(),
+        },
+    )?)
+}
+
+pub fn edit_key(
+    d: &dyn Daemon,
+    name: &str,
+    issued_at: Option<NaiveDate>,
+    expires_at: ExpiryEdit,
+    memo: Option<String>,
+) -> Result<(), String> {
+    expect_ok(request(
+        d,
+        &Request::Edit {
+            name: name.to_string(),
+            issued_at,
+            expires_at,
+            memo,
+        },
+    )?)
+}
+
+/// Removes the key. Returns the projects whose `.env` may still hold its placeholder.
+pub fn remove_key(d: &dyn Daemon, name: &str) -> Result<Vec<PathBuf>, String> {
+    match request(
+        d,
+        &Request::Remove {
+            name: name.to_string(),
+        },
+    )? {
+        Response::Removed { projects } => Ok(projects),
+        _ => Err(INVALID_RESPONSE.into()),
+    }
+}
+
+/// Deletes only the service's two variables from each `project/.env`.
+/// A project without a `.env` counts as done.
+pub fn clean_env(projects: &[PathBuf], service: &str) -> Vec<(PathBuf, Result<(), String>)> {
+    let svc = services::builtin(service);
+    projects
+        .iter()
+        .map(|project| {
+            let result = match &svc {
+                None => Err(UNKNOWN_SERVICE.to_string()),
+                Some(svc) => {
+                    let env = env_path(project);
+                    dotenv::remove(&env, &[svc.key_env, svc.base_env])
+                        .map_err(|e| format!("cannot edit {}: {e}", env.display()))
+                }
+            };
+            (project.clone(), result)
+        })
+        .collect()
+}
+
+pub fn check_keys(
+    d: &dyn Daemon,
+    name: Option<String>,
+) -> Result<Vec<(String, CheckRecord)>, String> {
+    match request(d, &Request::Check { name })? {
+        Response::Checked(records) => Ok(records),
+        _ => Err(INVALID_RESPONSE.into()),
+    }
+}
+
+/// The two lines a link would write, with the token and port hidden.
+pub fn link_preview(project: &Path, service: &str) -> Result<[String; 2], String> {
+    let svc = services::builtin(service).ok_or_else(|| UNKNOWN_SERVICE.to_string())?;
+    Ok(preview_lines(&svc, &host_for(project, None)))
+}
+
+/// Links the key to `project` and writes its `.env`. If the write fails, a
+/// binding this call created is undone; an existing one is kept. The token
+/// never appears in the result or the error.
+pub fn link_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<LinkDone, String> {
+    let svc = service_of(name)?;
+    let req = Request::Link {
+        name: name.to_string(),
+        project: project.to_path_buf(),
+    };
+    let Response::Linked {
+        token,
+        created,
+        port,
+    } = request(d, &req)?
+    else {
+        return Err(INVALID_RESPONSE.into());
+    };
+    let token = Zeroizing::new(token);
+    let env = env_path(project);
+    let base = base_url(&svc, &host_for(project, None), port);
+    if let Err(e) = dotenv::upsert(&env, &[(svc.key_env, &token), (svc.base_env, &base)]) {
+        if created {
+            // Best effort: the write error is what the user needs to see.
+            let _ = request(
+                d,
+                &Request::Unlink {
+                    name: name.to_string(),
+                    project: project.to_path_buf(),
+                },
+            );
+        }
+        return Err(format!("cannot write {}: {e}", env.display()));
+    }
+    Ok(LinkDone { created })
+}
+
+/// Unlinks the key from `project` and deletes its two lines from the `.env`.
+/// Returns whether a binding existed.
+pub fn unlink_project(d: &dyn Daemon, name: &str, project: &Path) -> Result<bool, String> {
+    let svc = service_of(name)?;
+    let req = Request::Unlink {
+        name: name.to_string(),
+        project: project.to_path_buf(),
+    };
+    let Response::Unlinked(removed) = request(d, &req)? else {
+        return Err(INVALID_RESPONSE.into());
+    };
+    let env = env_path(project);
+    dotenv::remove(&env, &[svc.key_env, svc.base_env])
+        .map_err(|e| format!("cannot edit {}: {e}", env.display()))?;
+    Ok(removed)
+}
+
+/// The key page of a built-in service. The only URL the app ever opens.
+pub fn issue_url(service: &str) -> Option<&'static str> {
+    services::builtin(service).map(|s| s.issue_page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::FakeDaemon;
     use crate::views::tests::{d, meta};
     use apiward_core::client::ClientError;
-    use apiward_core::model::{CheckStatus, Usage};
+    use apiward_core::model::CheckStatus;
     use serde_json::json;
 
     #[test]
@@ -195,5 +459,266 @@ mod tests {
                 json!({"op": "stats", "days": 7}),
             ]
         );
+    }
+
+    const SECRET: &str = "sk-test-SECRET-123";
+    const TOKEN: &str = "aw_ph_TESTTOKEN0123456789";
+
+    fn add_input(label: &str) -> AddInput {
+        AddInput {
+            service: "openai".into(),
+            label: label.into(),
+            secret: Zeroizing::new(SECRET.into()),
+            issued_at: d("2026-12-04"),
+            expires_at: None,
+            memo: String::new(),
+        }
+    }
+
+    /// Makes a directory read-only until dropped (restores 0700).
+    struct ReadOnlyDir(PathBuf);
+
+    impl Drop for ReadOnlyDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// `None` when running as root, which ignores directory permissions.
+    fn read_only(dir: &Path) -> Option<ReadOnlyDir> {
+        use std::os::unix::fs::PermissionsExt;
+        if apiward_core::platform::current_uid() == 0 {
+            eprintln!("skipped: root ignores directory permissions");
+            return None;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Some(ReadOnlyDir(dir.to_path_buf()))
+    }
+
+    #[test]
+    fn add_failure_never_echoes_secret() {
+        let fake = FakeDaemon::new(vec![Ok(Response::error(
+            "key check failed, not registered (openai/x): 401",
+        ))]);
+
+        let err = add_key(&fake, add_input("x")).unwrap_err();
+
+        assert_eq!(err, "key check failed, not registered (openai/x): 401");
+        assert!(!err.contains(SECRET));
+        assert_eq!(fake.ops(), ["add"]);
+        let req = &fake.requests()[0];
+        assert_eq!(req["name"], "openai/x");
+        assert_eq!(req["skip_check"], false);
+        let debug = fake.debug_requests();
+        assert_eq!(debug.len(), 1);
+        assert!(!debug[0].contains(SECRET), "{}", debug[0]);
+    }
+
+    #[test]
+    fn add_rejects_bad_label() {
+        let fake = FakeDaemon::new(Vec::new());
+        assert_eq!(
+            add_key(&fake, add_input("a b")).unwrap_err(),
+            "invalid name: use letters, digits, - and _"
+        );
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn add_rejects_empty_key_without_request() {
+        let fake = FakeDaemon::new(Vec::new());
+        let mut input = add_input("x");
+        input.secret = Zeroizing::new(" \n".into());
+        assert_eq!(add_key(&fake, input).unwrap_err(), "key is empty");
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn rotate_counts_linked_projects_from_show() {
+        let mut m = meta("openai/prod", None, None);
+        m.usages = vec![
+            Usage::Project {
+                path: "/p/one".into(),
+            },
+            Usage::Note {
+                text: "laptop".into(),
+            },
+            Usage::Project {
+                path: "/p/two".into(),
+            },
+        ];
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Key {
+                meta: m,
+                tokens: Vec::new(),
+            }),
+            Ok(Response::Ok),
+        ]);
+
+        let done = rotate_key(
+            &fake,
+            "openai/prod",
+            Zeroizing::new(SECRET.into()),
+            Some(d("2027-06-01")),
+        )
+        .unwrap();
+
+        assert_eq!(done, RotateDone { projects: 2 });
+        assert_eq!(fake.ops(), ["show", "rotate"]);
+        assert_eq!(fake.requests()[1]["expires_at"], "2027-06-01");
+        assert!(fake.debug_requests().iter().all(|r| !r.contains(SECRET)));
+    }
+
+    #[test]
+    fn rotate_failure_never_echoes_secret() {
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Key {
+                meta: meta("openai/prod", None, None),
+                tokens: Vec::new(),
+            }),
+            Ok(Response::error("key check failed (openai/prod): 401")),
+        ]);
+        let err =
+            rotate_key(&fake, "openai/prod", Zeroizing::new(SECRET.into()), None).unwrap_err();
+        assert!(!err.contains(SECRET));
+        assert!(fake.debug_requests().iter().all(|r| !r.contains(SECRET)));
+    }
+
+    #[test]
+    fn link_writes_env_and_hides_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::new(vec![Ok(Response::Linked {
+            token: TOKEN.into(),
+            created: true,
+            port: 7777,
+        })]);
+
+        let done = link_project(&fake, "openai/prod", dir.path()).unwrap();
+
+        assert_eq!(done, LinkDone { created: true });
+        assert!(!serde_json::to_string(&done).unwrap().contains(TOKEN));
+        assert_eq!(
+            fake.requests(),
+            vec![json!({"op": "link", "name": "openai/prod", "project": dir.path()})]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            format!("OPENAI_API_KEY={TOKEN}\nOPENAI_BASE_URL=http://127.0.0.1:7777/openai/v1\n")
+        );
+    }
+
+    #[test]
+    fn link_rolls_back_when_env_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(_guard) = read_only(dir.path()) else {
+            return;
+        };
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Linked {
+                token: TOKEN.into(),
+                created: true,
+                port: 7777,
+            }),
+            Ok(Response::Unlinked(true)),
+        ]);
+
+        let err = link_project(&fake, "openai/prod", dir.path()).unwrap_err();
+
+        let env = dir.path().join(".env");
+        assert!(
+            err.starts_with(&format!("cannot write {}: ", env.display())),
+            "{err}"
+        );
+        assert!(!err.contains(TOKEN));
+        assert_eq!(fake.ops(), ["link", "unlink"]);
+        assert_eq!(
+            fake.requests()[1],
+            json!({"op": "unlink", "name": "openai/prod", "project": dir.path()})
+        );
+    }
+
+    #[test]
+    fn link_relink_failure_keeps_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(_guard) = read_only(dir.path()) else {
+            return;
+        };
+        let fake = FakeDaemon::new(vec![Ok(Response::Linked {
+            token: TOKEN.into(),
+            created: false,
+            port: 7777,
+        })]);
+
+        let err = link_project(&fake, "openai/prod", dir.path()).unwrap_err();
+
+        assert!(err.starts_with("cannot write "), "{err}");
+        assert!(!err.contains(TOKEN));
+        assert_eq!(fake.ops(), ["link"]);
+    }
+
+    #[test]
+    fn unlink_removes_env_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        std::fs::write(
+            &env,
+            "A=1\nOPENAI_API_KEY=aw_ph_x\nOPENAI_BASE_URL=http://127.0.0.1:7777/openai/v1\n",
+        )
+        .unwrap();
+        let fake = FakeDaemon::new(vec![Ok(Response::Unlinked(true))]);
+
+        assert!(unlink_project(&fake, "openai/prod", dir.path()).unwrap());
+
+        assert_eq!(fake.ops(), ["unlink"]);
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "A=1\n");
+    }
+
+    #[test]
+    fn remove_then_clean_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("p1");
+        std::fs::create_dir(&p1).unwrap();
+        std::fs::write(
+            p1.join(".env"),
+            "OPENAI_API_KEY=aw_ph_x\nOPENAI_BASE_URL=http://127.0.0.1:7777/openai/v1\nOTHER=1\n",
+        )
+        .unwrap();
+        let fake = FakeDaemon::new(vec![Ok(Response::Removed {
+            projects: vec![p1.clone()],
+        })]);
+
+        let projects = remove_key(&fake, "openai/prod").unwrap();
+        assert_eq!(projects, vec![p1.clone()]);
+        assert_eq!(fake.ops(), ["remove"]);
+
+        let results = clean_env(&projects, "openai");
+        assert_eq!(results, vec![(p1.clone(), Ok(()))]);
+        assert_eq!(
+            std::fs::read_to_string(p1.join(".env")).unwrap(),
+            "OTHER=1\n"
+        );
+
+        // A project without a .env is fine; an unknown service is not.
+        let missing = dir.path().join("p2");
+        assert_eq!(
+            clean_env(std::slice::from_ref(&missing), "openai"),
+            vec![(missing.clone(), Ok(()))]
+        );
+        assert_eq!(
+            clean_env(std::slice::from_ref(&missing), "nope"),
+            vec![(missing, Err("unknown service".to_string()))]
+        );
+    }
+
+    #[test]
+    fn open_issue_page_rejects_unknown() {
+        assert_eq!(
+            issue_url("openai"),
+            Some("https://platform.openai.com/api-keys")
+        );
+        assert_eq!(issue_url("unknown"), None);
+        assert_eq!(issue_url("https://evil.example/"), None);
+        assert_eq!(issue_url(""), None);
     }
 }
