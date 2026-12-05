@@ -3,6 +3,7 @@
 //! and stats, runs the daily auto check, sends due notices and refreshes the
 //! menu bar. `tick` is one round and does not depend on Tauri.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use std::time::Duration as StdDuration;
 use apiward_core::ipc::{Request, Response};
 use apiward_core::model::KeyMeta;
 use apiward_core::stats::KeyStats;
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
@@ -55,7 +56,20 @@ pub fn tick(
     settings: &Settings,
     now: DateTime<Utc>,
 ) -> TickResult {
-    match try_tick(d, state, settings, now) {
+    // Expiry dates are calendar dates the user typed, so "today" is local.
+    let today = now.with_timezone(&Local).date_naive();
+    tick_at(d, state, settings, now, today)
+}
+
+/// `tick` with the local date given, so tests do not depend on the time zone.
+fn tick_at(
+    d: &dyn Daemon,
+    state: &mut State,
+    settings: &Settings,
+    now: DateTime<Utc>,
+    today: NaiveDate,
+) -> TickResult {
+    match try_tick(d, state, settings, now, today) {
         Ok((next, summary, notices)) => {
             *state = next;
             TickResult {
@@ -77,9 +91,10 @@ fn try_tick(
     state: &State,
     settings: &Settings,
     now: DateTime<Utc>,
+    today: NaiveDate,
 ) -> Result<(State, TraySummary, Vec<Notice>), String> {
-    // Expiry dates are calendar dates the user typed, so "today" is local.
-    let today = now.with_timezone(&Local).date_naive();
+    // The daemon counts stats days in UTC.
+    let stats_today = now.date_naive();
     let mut next = state.clone();
 
     let mut keys = list(d)?;
@@ -94,10 +109,22 @@ fn try_tick(
         keys = list(d)?;
     }
 
-    next.prune(today, &keys);
-    let (notices, ids) = rules::due(&keys, &stats, today, &next.sent, &settings.notify);
+    next.prune(today, stats_today, &keys);
+    let (notices, ids) = rules::due(
+        &keys,
+        &stats,
+        today,
+        stats_today,
+        &next.sent,
+        &settings.notify,
+    );
     for id in ids {
-        next.sent.insert(id, today);
+        let day = if State::is_stats_id(&id) {
+            stats_today
+        } else {
+            today
+        };
+        next.sent.insert(id, day);
     }
     // A click on a notice opens the most urgent key it was about. `More` has
     // no key and leaves the last one in place.
@@ -155,7 +182,11 @@ pub fn spawn(app: AppHandle, daemon: Arc<dyn Daemon>, rx: Receiver<()>) {
 
 fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
     loop {
-        run_once(app, daemon);
+        // A bug in one round must not end the background check.
+        let round = std::panic::catch_unwind(AssertUnwindSafe(|| run_once(app, daemon)));
+        if round.is_err() {
+            eprintln!("apiward: the background check failed; it will run again");
+        }
         match rx.recv_timeout(INTERVAL) {
             Ok(()) => {
                 // A burst of changes gives one round.
@@ -289,6 +320,63 @@ mod tests {
                 json!({"op": "stats", "days": 8}),
             ]
         );
+    }
+
+    #[test]
+    fn stats_rules_use_the_utc_day() {
+        use apiward_core::stats::{DayStats, KeyStats, ProjectCount};
+        // 20:00 UTC on the 4th is already the 5th in the local zone.
+        let now: DateTime<Utc> = "2026-12-04T20:00:00Z".parse().unwrap();
+        let local = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let utc = now.date_naive();
+        let stats = || {
+            Response::Stats(vec![KeyStats {
+                key: "openai/prod".into(),
+                days: (0..8)
+                    .rev()
+                    .map(|i| DayStats {
+                        date: utc - Duration::days(i),
+                        calls: if i == 0 { 3 } else { 1 },
+                        rate_limited: u64::from(i == 0),
+                        upstream_rate_limited: 0,
+                        rate_limited_projects: if i == 0 {
+                            vec![ProjectCount {
+                                project: "/p/shop".into(),
+                                count: 1,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    })
+                    .collect(),
+            }])
+        };
+        let keys = || Response::Keys(vec![meta("openai/prod", None, Some(CheckStatus::Ok))]);
+        let fake = FakeDaemon::new(vec![Ok(keys()), Ok(stats()), Ok(keys()), Ok(stats())]);
+        let settings = Settings {
+            auto_check: false,
+            ..Default::default()
+        };
+        let mut state = State::default();
+
+        let first = tick_at(&fake, &mut state, &settings, now, local);
+        assert_eq!(
+            first.notices,
+            vec![Notice::RateLimited {
+                key: "openai/prod".into(),
+                project: "/p/shop".into()
+            }]
+        );
+        assert_eq!(
+            state
+                .sent
+                .ids
+                .get("ratelimit:openai/prod:/p/shop:2026-12-04"),
+            Some(&utc)
+        );
+        let second = tick_at(&fake, &mut state, &settings, now, local);
+        assert!(second.ok);
+        assert!(second.notices.is_empty());
     }
 
     #[test]

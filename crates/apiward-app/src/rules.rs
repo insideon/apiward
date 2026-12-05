@@ -41,7 +41,9 @@ pub enum Notice {
 impl Notice {
     /// Dedup id. Expiry and Rejected look up the key's `expires_at` /
     /// `last_check`, so a rotated key or a new check gets a fresh id.
-    pub fn id(&self, keys: &[KeyMeta], today: NaiveDate) -> String {
+    /// `today` is the local date (expiry dates are local calendar dates);
+    /// `stats_today` is the UTC date the daemon's stats days are counted in.
+    pub fn id(&self, keys: &[KeyMeta], today: NaiveDate, stats_today: NaiveDate) -> String {
         match self {
             Notice::Expiry {
                 key,
@@ -61,9 +63,9 @@ impl Notice {
                 format!("rejected:{key}:{at}")
             }
             Notice::RateLimited { key, project } => {
-                format!("ratelimit:{key}:{}:{today}", project.display())
+                format!("ratelimit:{key}:{}:{stats_today}", project.display())
             }
-            Notice::Unusual { key, .. } => format!("unusual:{key}:{today}"),
+            Notice::Unusual { key, .. } => format!("unusual:{key}:{stats_today}"),
             Notice::More { count } => format!("more:{count}:{today}"),
         }
     }
@@ -138,6 +140,7 @@ pub fn due(
     keys: &[KeyMeta],
     stats: &[KeyStats],
     today: NaiveDate,
+    stats_today: NaiveDate,
     sent: &Sent,
     on: &NotifySettings,
 ) -> (Vec<Notice>, Vec<String>) {
@@ -182,7 +185,7 @@ pub fn due(
         let Some(last) = s.days.last() else {
             continue;
         };
-        if last.date != today {
+        if last.date != stats_today {
             continue;
         }
         if on.rate_limit {
@@ -220,7 +223,7 @@ pub fn due(
         .chain(limited)
         .chain(unusual)
         .map(|n| {
-            let id = n.id(keys, today);
+            let id = n.id(keys, today, stats_today);
             (n, id)
         })
         .filter(|(_, id)| !sent.contains(id))
@@ -273,7 +276,7 @@ mod tests {
         NotifySettings::default()
     }
     fn run(keys: &[KeyMeta], stats: &[KeyStats], sent: &Sent) -> (Vec<Notice>, Vec<String>) {
-        due(keys, stats, today(), sent, &all_on())
+        due(keys, stats, today(), today(), sent, &all_on())
     }
     fn record(sent: &mut Sent, ids: &[String]) {
         for i in ids {
@@ -336,9 +339,16 @@ mod tests {
         // same expiry date, today is 2 days later
         let later = today() + Duration::days(2);
         assert!(
-            due(std::slice::from_ref(&k5), &[], later, &sent, &all_on())
-                .0
-                .is_empty()
+            due(
+                std::slice::from_ref(&k5),
+                &[],
+                later,
+                later,
+                &sent,
+                &all_on()
+            )
+            .0
+            .is_empty()
         );
         // Nothing sent and d=5: only stage 7.
         let k = key("a", Some(today() + Duration::days(5)));
@@ -355,7 +365,7 @@ mod tests {
         record(&mut sent2, &ids);
         // Then d=1 notifies stage 1.
         let day_before = today() + Duration::days(4);
-        let (n, _) = due(&[k], &[], day_before, &sent2, &all_on());
+        let (n, _) = due(&[k], &[], day_before, day_before, &sent2, &all_on());
         assert_eq!(
             n,
             vec![Notice::Expiry {
@@ -479,6 +489,7 @@ mod tests {
             &[k, key("a", None)],
             &[st],
             today(),
+            today(),
             &Sent::default(),
             &all_on(),
         );
@@ -494,7 +505,11 @@ mod tests {
             rejected: false,
             ..Default::default()
         };
-        assert!(due(&[k], &[], today(), &Sent::default(), &on).0.is_empty());
+        assert!(
+            due(&[k], &[], today(), today(), &Sent::default(), &on)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -528,7 +543,7 @@ mod tests {
             expiry: false,
             ..Default::default()
         };
-        let (n, ids) = due(&keys, &[], today(), &Sent::default(), &on);
+        let (n, ids) = due(&keys, &[], today(), today(), &Sent::default(), &on);
         assert_eq!(n.len(), 3);
         assert!(n.iter().all(|x| matches!(x, Notice::Rejected { .. })));
         assert!(!n.iter().any(|x| matches!(x, Notice::More { .. })));
@@ -551,7 +566,7 @@ mod tests {
             .insert("ratelimit:svc/a:/p:2026-01-01".into(), long_ago);
         st.sent.insert("unusual:svc/a:2026-01-01".into(), long_ago);
         st.sent.insert("weird".into(), long_ago);
-        st.prune(today(), &keys);
+        st.prune(today(), today(), &keys);
         assert!(st.sent.contains(&exp_id) && st.sent.contains(&rej_id));
         assert_eq!(st.sent.ids.len(), 2);
         assert!(run(&keys, &[], &st.sent).0.is_empty());
@@ -566,8 +581,34 @@ mod tests {
         st.sent
             .insert("rejected:svc/b:2026-12-04T01:00:00Z".into(), today());
         // a was rotated (new expiry); b was removed.
-        st.prune(today(), &[key("a", Some(d("2027-01-01")))]);
+        st.prune(today(), today(), &[key("a", Some(d("2027-01-01")))]);
         assert!(st.sent.ids.is_empty());
+    }
+
+    #[test]
+    fn stats_use_the_utc_day() {
+        // Local date is already the 5th; the stats' last (UTC) day is the 4th.
+        let local = today() + Duration::days(1);
+        let k = key("a", None);
+        let st = stats_for("a", 0, 150, &["/p"]);
+        let (n, ids) = due(
+            std::slice::from_ref(&k),
+            std::slice::from_ref(&st),
+            local,
+            today(),
+            &Sent::default(),
+            &all_on(),
+        );
+        assert_eq!(n.len(), 2);
+        assert!(matches!(n[0], Notice::RateLimited { .. }));
+        assert!(matches!(n[1], Notice::Unusual { .. }));
+        assert_eq!(
+            ids,
+            vec![
+                "ratelimit:svc/a:/p:2026-12-04".to_string(),
+                "unusual:svc/a:2026-12-04".to_string(),
+            ]
+        );
     }
 
     #[test]

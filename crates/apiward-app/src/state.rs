@@ -36,6 +36,11 @@ pub struct State {
 }
 
 impl State {
+    /// Rate-limit and unusual-calls ids are dated with the UTC stats day.
+    pub fn is_stats_id(id: &str) -> bool {
+        id.starts_with("ratelimit:") || id.starts_with("unusual:")
+    }
+
     pub fn load(path: &Path) -> State {
         std::fs::read(path)
             .ok()
@@ -53,8 +58,12 @@ impl State {
     /// while its key's last check still has that time. Otherwise an expired or
     /// still-rejected key would notify again every 40 days. Those ids are
     /// dropped once the key is gone or rotated.
-    pub fn prune(&mut self, today: NaiveDate, keys: &[KeyMeta]) {
+    ///
+    /// `today` is the local date; `stats_today` the UTC date that rate-limit
+    /// and unusual-calls ids are dated and recorded with.
+    pub fn prune(&mut self, today: NaiveDate, stats_today: NaiveDate, keys: &[KeyMeta]) {
         let cutoff = today - Duration::days(40);
+        let stats_cutoff = stats_today - Duration::days(40);
         self.sent.ids.retain(|id, recorded| {
             let by_key = |name: &str| keys.iter().find(|k| k.name.to_string() == name);
             match id.split_once(':') {
@@ -75,6 +84,7 @@ impl State {
                         .is_some_and(|c| c.at.to_rfc3339_opts(SecondsFormat::Secs, true) == at),
                     None => *recorded >= cutoff,
                 },
+                _ if State::is_stats_id(id) => *recorded >= stats_cutoff,
                 _ => *recorded >= cutoff,
             }
         });
@@ -110,7 +120,7 @@ mod tests {
         s.save(&p).unwrap();
         let mut back = State::load(&p);
         assert_eq!(back, s);
-        back.prune(today, &[]);
+        back.prune(today, today, &[]);
         assert!(!back.sent.contains("old"));
         assert!(back.sent.contains("edge") && back.sent.contains("new"));
         use std::os::unix::fs::PermissionsExt;
@@ -120,5 +130,25 @@ mod tests {
         );
         std::fs::write(&p, "garbage").unwrap();
         assert_eq!(State::load(&p), State::default());
+    }
+
+    #[test]
+    fn stats_ids_age_against_the_utc_day() {
+        // Local date is already the 5th while the UTC day is still the 4th.
+        let local = d("2026-12-05");
+        let utc = d("2026-12-04");
+        let mut s = State::default();
+        s.sent.insert(
+            "ratelimit:svc/a:/p:2026-10-25".into(),
+            utc - Duration::days(40),
+        );
+        s.sent
+            .insert("unusual:svc/a:2026-10-25".into(), utc - Duration::days(40));
+        s.sent
+            .insert("unusual:svc/a:2026-10-24".into(), utc - Duration::days(41));
+        s.prune(local, utc, &[]);
+        assert!(s.sent.contains("ratelimit:svc/a:/p:2026-10-25"));
+        assert!(s.sent.contains("unusual:svc/a:2026-10-25"));
+        assert!(!s.sent.contains("unusual:svc/a:2026-10-24"));
     }
 }

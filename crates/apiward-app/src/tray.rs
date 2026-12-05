@@ -14,7 +14,12 @@ const MAX_LINES: usize = 5;
 
 pub const TRAY_ID: &str = "main";
 pub const MENU_OPEN: &str = "open";
-pub const MENU_LIST: &str = "list";
+/// Menu ids of lines that open the key list start with `list:`.
+pub const MENU_LIST_PREFIX: &str = "list:";
+const ID_MORE: &str = "list:more";
+const ID_OK: &str = "list:ok";
+const ID_NONE: &str = "list:none";
+const ID_PROBLEM: &str = "list:problem";
 pub const MENU_SETTINGS: &str = "settings";
 pub const MENU_QUIT: &str = "quit";
 /// Menu ids of key lines are `key:{name}`.
@@ -32,6 +37,8 @@ pub struct TrayLine {
     /// The key the line is about; `None` for "and n more" and "OK" lines.
     pub key: Option<String>,
     pub text: String,
+    /// Menu item id: `key:{name}` for a key line, `list:…` for the others.
+    pub id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +80,11 @@ fn attention(v: &KeyView) -> Option<(u8, i64, String, bool)> {
 }
 
 pub fn summarize(views: &[KeyView], stats: &[KeyStats]) -> TraySummary {
+    // Like `rules::due`: stats of keys the list no longer has are ignored.
+    let stats: Vec<&KeyStats> = stats
+        .iter()
+        .filter(|s| views.iter().any(|v| v.name == s.key))
+        .collect();
     let mut needs: Vec<(u8, i64, &str, String, bool)> = views
         .iter()
         .filter_map(|v| attention(v).map(|(r, d, t, a)| (r, d, v.name.as_str(), t, a)))
@@ -91,20 +103,24 @@ pub fn summarize(views: &[KeyView], stats: &[KeyStats]) -> TraySummary {
         .iter()
         .take(MAX_LINES)
         .map(|(_, _, key, text, _)| TrayLine {
+            id: format!("{MENU_KEY_PREFIX}{key}"),
             key: Some((*key).to_string()),
             text: text.clone(),
         })
         .collect();
     if needs.len() > MAX_LINES {
-        lines.push(plain(format!("and {} more", needs.len() - MAX_LINES)));
+        lines.push(plain(
+            ID_MORE,
+            format!("and {} more", needs.len() - MAX_LINES),
+        ));
     }
     let others = views.len() - needs.len();
     if views.is_empty() {
-        lines.push(plain("No keys yet".into()));
+        lines.push(plain(ID_NONE, "No keys yet".into()));
     } else if needs.is_empty() {
-        lines.push(plain(format!("✓ {others} keys OK")));
+        lines.push(plain(ID_OK, format!("✓ {others} keys OK")));
     } else if others > 0 {
-        lines.push(plain(format!("✓ {others} other keys OK")));
+        lines.push(plain(ID_OK, format!("✓ {others} other keys OK")));
     }
 
     // Each key's stats end with today, so the last day is today's count.
@@ -128,8 +144,12 @@ pub fn summarize(views: &[KeyView], stats: &[KeyStats]) -> TraySummary {
     }
 }
 
-fn plain(text: String) -> TrayLine {
-    TrayLine { key: None, text }
+fn plain(id: &str, text: String) -> TrayLine {
+    TrayLine {
+        key: None,
+        text,
+        id: id.to_string(),
+    }
 }
 
 pub fn summarize_error(message: &str) -> TraySummary {
@@ -144,20 +164,23 @@ pub fn summarize_error(message: &str) -> TraySummary {
 fn build_menu(app: &AppHandle, s: &TraySummary) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
     if let Some(problem) = &s.problem {
-        menu.append(&MenuItem::new(app, problem, false, None::<&str>)?)?;
+        // Opens the window, which shows the same problem in full.
+        menu.append(&MenuItem::with_id(
+            app,
+            ID_PROBLEM,
+            problem,
+            true,
+            None::<&str>,
+        )?)?;
     } else {
         for line in &s.lines {
-            let item = match &line.key {
-                Some(key) => MenuItem::with_id(
-                    app,
-                    format!("{MENU_KEY_PREFIX}{key}"),
-                    &line.text,
-                    true,
-                    None::<&str>,
-                )?,
-                None => MenuItem::with_id(app, MENU_LIST, &line.text, true, None::<&str>)?,
-            };
-            menu.append(&item)?;
+            menu.append(&MenuItem::with_id(
+                app,
+                &line.id,
+                &line.text,
+                true,
+                None::<&str>,
+            )?)?;
         }
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -228,7 +251,7 @@ pub fn apply(app: &AppHandle, summary: &TraySummary) -> tauri::Result<()> {
 pub fn initial_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     build_menu(
         app,
-        // Shown as the single, disabled line until the first round ends.
+        // The single line until the first round ends.
         &summarize_error("Checking…"),
     )
 }
@@ -274,7 +297,9 @@ mod tests {
             ]
         );
         assert_eq!(s.lines[0].key.as_deref(), Some("stripe/live"));
+        assert_eq!(s.lines[0].id, "key:stripe/live");
         assert_eq!(s.lines[2].key, None);
+        assert_eq!(s.lines[2].id, "list:ok");
         assert_eq!(s.level, TrayLevel::Alert);
         assert_eq!(s.problem, None);
     }
@@ -310,8 +335,11 @@ mod tests {
         assert_eq!(texts(&s), vec!["✓ 2 keys OK"]);
         assert_eq!(s.level, TrayLevel::Normal);
 
+        assert_eq!(s.lines[0].id, "list:ok");
+
         let s = summarize(&[], &[]);
         assert_eq!(texts(&s), vec!["No keys yet"]);
+        assert_eq!(s.lines[0].id, "list:none");
         assert_eq!(s.level, TrayLevel::Normal);
         assert_eq!(s.calls_today, None);
     }
@@ -326,6 +354,7 @@ mod tests {
         assert_eq!(s.lines[4].text, "⚠ x/k5  check failed");
         assert_eq!(s.lines[5].text, "and 2 more");
         assert_eq!(s.lines[5].key, None);
+        assert_eq!(s.lines[5].id, "list:more");
     }
 
     #[test]
@@ -366,5 +395,9 @@ mod tests {
 
         let s = summarize(&views, &[stats("x/a", 100, 300), stats("x/b", 10, 120)]);
         assert_eq!(s.calls_line().as_deref(), Some("420 calls today · unusual"));
+
+        // Stats of a key the list does not have are ignored, as in `rules::due`.
+        let s = summarize(&views, &[stats("x/a", 100, 300), stats("x/gone", 10, 500)]);
+        assert_eq!(s.calls_line().as_deref(), Some("300 calls today · normal"));
     }
 }

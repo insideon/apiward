@@ -27,7 +27,9 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use crate::daemon::{Daemon, SocketDaemon};
 use crate::scheduler::{Rescan, SharedState};
 use crate::state::State;
-use crate::tray::{MENU_KEY_PREFIX, MENU_LIST, MENU_OPEN, MENU_QUIT, MENU_SETTINGS, TRAY_ID};
+use crate::tray::{
+    MENU_KEY_PREFIX, MENU_LIST_PREFIX, MENU_OPEN, MENU_QUIT, MENU_SETTINGS, TRAY_ID,
+};
 
 const MAIN_WINDOW: &str = "main";
 /// The webview listens for this and sets its location hash.
@@ -96,12 +98,13 @@ fn open_after_activation(app: &AppHandle) {
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
         MENU_OPEN => open_after_activation(app),
-        MENU_LIST => open_at(app, LIST_ROUTE),
         MENU_SETTINGS => open_at(app, SETTINGS_ROUTE),
         MENU_QUIT => app.exit(0),
         _ => {
             if let Some(key) = id.strip_prefix(MENU_KEY_PREFIX) {
                 open_at(app, &key_route(key));
+            } else if id.starts_with(MENU_LIST_PREFIX) {
+                open_at(app, LIST_ROUTE);
             }
         }
     }

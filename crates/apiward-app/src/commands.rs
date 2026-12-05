@@ -254,6 +254,7 @@ pub async fn get_settings(app: AppHandle) -> Result<crate::settings::Settings, S
 #[tauri::command]
 pub async fn set_settings(
     app: AppHandle,
+    rescan: State<'_, Rescan>,
     settings: crate::settings::Settings,
 ) -> Result<(), String> {
     blocking(move || {
@@ -266,12 +267,14 @@ pub async fn set_settings(
             .map_err(|e| format!("cannot save settings: {e}"))
     })
     .await
+    // A changed setting (auto check, a notice kind) applies at once.
+    .inspect(|_| rescan.poke())
 }
 
 /// `None` when apiward is not installed (a development run).
 #[tauri::command]
 pub async fn get_launch_at_login() -> Result<Option<bool>, String> {
-    blocking(|| Ok(crate::login::launch_at_login())).await
+    blocking(crate::login::launch_at_login).await
 }
 
 #[tauri::command]

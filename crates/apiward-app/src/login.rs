@@ -67,9 +67,9 @@ pub fn parse_enabled(print_disabled: &str) -> bool {
     })
 }
 
-/// `None` when the app is not installed (a development run), where it cannot
-/// be set.
-pub fn launch_at_login() -> Option<bool> {
+/// `Ok(None)` when the app is not installed (a development run), where it
+/// cannot be set; `Err` when launchctl cannot tell.
+pub fn launch_at_login() -> Result<Option<bool>, String> {
     launch_at_login_with(&System)
 }
 
@@ -77,14 +77,12 @@ pub fn set_launch_at_login(on: bool) -> Result<(), String> {
     set_launch_at_login_with(&System, on)
 }
 
-fn launch_at_login_with(l: &dyn Launchctl) -> Option<bool> {
+fn launch_at_login_with(l: &dyn Launchctl) -> Result<Option<bool>, String> {
     if !l.plist_exists() {
-        return None;
+        return Ok(None);
     }
-    // If launchctl cannot tell, the setting is shown as unavailable.
     l.print_disabled(current_uid())
-        .ok()
-        .map(|out| parse_enabled(&out))
+        .map(|out| Some(parse_enabled(&out)))
 }
 
 fn set_launch_at_login_with(l: &dyn Launchctl, on: bool) -> Result<(), String> {
@@ -156,7 +154,7 @@ mod tests {
     #[test]
     fn not_installed_is_none_and_cannot_be_set() {
         let f = fake(false, Ok(""));
-        assert_eq!(launch_at_login_with(&f), None);
+        assert_eq!(launch_at_login_with(&f), Ok(None));
         assert_eq!(
             set_launch_at_login_with(&f, true).unwrap_err(),
             NOT_INSTALLED
@@ -165,14 +163,24 @@ mod tests {
     }
 
     #[test]
-    fn installed_reads_and_sets_for_the_current_user() {
+    fn installed_reads_the_setting() {
         let f = fake(true, Ok("\"dev.apiward.app\" => disabled\n"));
-        assert_eq!(launch_at_login_with(&f), Some(false));
+        assert_eq!(launch_at_login_with(&f), Ok(Some(false)));
         let f = fake(true, Ok(""));
-        assert_eq!(launch_at_login_with(&f), Some(true));
-        let f = fake(true, Err("boom"));
-        assert_eq!(launch_at_login_with(&f), None);
+        assert_eq!(launch_at_login_with(&f), Ok(Some(true)));
+    }
 
+    #[test]
+    fn print_disabled_failure_is_an_error() {
+        let f = fake(true, Err("launchctl print-disabled failed"));
+        assert_eq!(
+            launch_at_login_with(&f),
+            Err("launchctl print-disabled failed".to_string())
+        );
+    }
+
+    #[test]
+    fn sets_for_the_current_user() {
         let f = fake(true, Ok(""));
         set_launch_at_login_with(&f, false).unwrap();
         set_launch_at_login_with(&f, true).unwrap();
