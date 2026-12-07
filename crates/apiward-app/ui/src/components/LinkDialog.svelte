@@ -20,6 +20,10 @@
   let linkButton = $state<HTMLButtonElement>();
 
   async function choose() {
+    // A failed or cancelled second pick must not leave Link enabled for the
+    // folder picked before.
+    folder = null;
+    preview = null;
     busy = true;
     error = null;
     try {
