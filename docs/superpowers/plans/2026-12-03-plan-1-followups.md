@@ -91,3 +91,4 @@ GUI 스펙(2026-12-04)에서 계획 번호가 바뀌었다: 보안 강화 = 계�
 - SecretInput 오류 시 비우기를 고정하는 DOM 테스트 (happy-dom)
 - get_welcome/set_welcomed 메인 스레드 동기 실행, 로그인 안내 aria-describedby
 - CheckBundle이 ACL을 검사하지 않음 (`ditto --noacl`에 의존), check_bundle 테스트 소켓 경로 길이
+- 창을 다시 열 때 navigate와 focus로 화면이 두 번 다시 읽힘

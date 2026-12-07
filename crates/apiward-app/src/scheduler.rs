@@ -201,18 +201,15 @@ pub fn spawn(app: AppHandle, daemon: Arc<dyn Daemon>, rx: Receiver<()>) {
 
 fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
     let started = Utc::now();
-    // Another user's login started the app, but the daemon serves only its
-    // allowed users. Quit quietly with 0: the LaunchAgent restarts the app
-    // only after an unsuccessful exit.
-    if crate::daemon::refuses_this_user(daemon) {
-        app.exit(0);
-        return;
-    }
     loop {
         // A bug in one round must not end the background check.
         let round = std::panic::catch_unwind(AssertUnwindSafe(|| run_once(app, daemon, started)));
         if round.is_err() {
             eprintln!("apiward: the background check failed; it will run again");
+        }
+        if quits_after_round(round.unwrap_or(false), daemon) {
+            app.exit(0);
+            return;
         }
         match rx.recv_timeout(next_wait(started, Utc::now())) {
             Ok(()) => {
@@ -227,7 +224,17 @@ fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
     }
 }
 
-fn run_once(app: &AppHandle, daemon: &dyn Daemon, started: DateTime<Utc>) {
+/// After a failed round, whether the app should quit: another user's login
+/// started it, but the daemon serves only its allowed users. Checked after
+/// every failed round, so an app started before the daemon was up still quits
+/// once the daemon answers. The caller exits quietly with 0: the LaunchAgent
+/// restarts the app only after an unsuccessful exit.
+fn quits_after_round(round_ok: bool, daemon: &dyn Daemon) -> bool {
+    !round_ok && crate::daemon::refuses_this_user(daemon)
+}
+
+/// One round with its side effects; returns whether the daemon answered.
+fn run_once(app: &AppHandle, daemon: &dyn Daemon, started: DateTime<Utc>) -> bool {
     let settings = crate::commands::settings_path(app)
         .map(|p| Settings::load(&p))
         .unwrap_or_default();
@@ -270,6 +277,7 @@ fn run_once(app: &AppHandle, daemon: &dyn Daemon, started: DateTime<Utc>) {
             eprintln!("apiward: cannot update the menu bar: {e}");
         }
     });
+    result.ok
 }
 
 pub fn lock(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
@@ -295,6 +303,20 @@ mod tests {
     /// App start, long enough before `now()` that the start delay is over.
     fn started() -> DateTime<Utc> {
         now() - Duration::hours(1)
+    }
+
+    #[test]
+    fn a_failed_round_quits_only_when_this_user_is_refused() {
+        // A good round asks nothing more.
+        let fake = FakeDaemon::new(vec![]);
+        assert!(!quits_after_round(true, &fake));
+        assert!(fake.ops().is_empty());
+        // The daemon came up and refuses this user: quit.
+        let fake = FakeDaemon::new(vec![Err(ClientError::NotAllowed("no".into()))]);
+        assert!(quits_after_round(false, &fake));
+        // Still down: keep trying.
+        let fake = FakeDaemon::new(vec![Err(ClientError::NotRunning)]);
+        assert!(!quits_after_round(false, &fake));
     }
 
     #[test]

@@ -443,8 +443,19 @@ fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
         Step::Remove(APP_TMP_PATH.into()),
         // No ACLs: they could grant write access the mode bits do not show.
         Step::Run(Cmd::new(DITTO, &["--noacl", &src, APP_TMP_PATH])),
-        // The build is unsigned; an ad-hoc signature with the hardened runtime
-        // keeps other processes from injecting code or attaching a debugger.
+        // Root does nothing through the bundle's contents until CheckBundle has
+        // passed: ditto copies symlinks as they are, and the source could change
+        // after validation. chown -R and chmod -R act on the links themselves
+        // (no -L), so they are safe before the check.
+        Step::Run(Cmd::new(CHOWN, &["-R", "root:wheel", APP_TMP_PATH])),
+        // Root's chown keeps setuid/setgid bits; a planted one would be setuid-root.
+        Step::Run(Cmd::new(CHMOD, &["-R", "go-w,ug-s", APP_TMP_PATH])),
+        // Check the root-owned copy itself, not only the source. A refused copy
+        // stays in the root-only folder; the next install removes it.
+        Step::CheckBundle(APP_TMP_PATH.into()),
+        // Only now does root write inside the bundle. The build is unsigned; an
+        // ad-hoc signature with the hardened runtime keeps other processes from
+        // injecting code or attaching a debugger.
         Step::Run(Cmd::new(
             CODESIGN,
             &[
@@ -456,12 +467,8 @@ fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
                 APP_TMP_PATH,
             ],
         )),
-        Step::Run(Cmd::new(CHOWN, &["-R", "root:wheel", APP_TMP_PATH])),
-        // Root's chown keeps setuid/setgid bits; a planted one would be setuid-root.
+        // codesign rewrites files; apply the mode rules and check once more.
         Step::Run(Cmd::new(CHMOD, &["-R", "go-w,ug-s", APP_TMP_PATH])),
-        // Re-check the root-owned copy itself, not only the source: the source
-        // could change after validation, and ditto copies symlinks as they are.
-        // A refused copy stays in the root-only folder; the next install removes it.
         Step::CheckBundle(APP_TMP_PATH.into()),
         Step::Remove(APP_PATH.into()),
         Step::Run(Cmd::new(MV, &[APP_TMP_PATH, APP_PATH])),
@@ -1371,45 +1378,21 @@ mod tests {
     const SRC_APP: &str = "/Users/me/build/apiward.app";
 
     fn app_steps() -> Vec<Step> {
+        const TMP: &str = "/usr/local/libexec/apiward/apiward.app.tmp";
+        let chmod = || run("/bin/chmod", &["-R", "go-w,ug-s", TMP]);
         vec![
             Step::CheckRootOnly(p("/usr/local/libexec/apiward")),
-            Step::Remove(p("/usr/local/libexec/apiward/apiward.app.tmp")),
-            run(
-                "/usr/bin/ditto",
-                &[
-                    "--noacl",
-                    SRC_APP,
-                    "/usr/local/libexec/apiward/apiward.app.tmp",
-                ],
-            ),
+            Step::Remove(p(TMP)),
+            run("/usr/bin/ditto", &["--noacl", SRC_APP, TMP]),
+            run("/usr/sbin/chown", &["-R", "root:wheel", TMP]),
+            chmod(),
+            Step::CheckBundle(p(TMP)),
             run(
                 "/usr/bin/codesign",
-                &[
-                    "--force",
-                    "--sign",
-                    "-",
-                    "--options",
-                    "runtime",
-                    "/usr/local/libexec/apiward/apiward.app.tmp",
-                ],
+                &["--force", "--sign", "-", "--options", "runtime", TMP],
             ),
-            run(
-                "/usr/sbin/chown",
-                &[
-                    "-R",
-                    "root:wheel",
-                    "/usr/local/libexec/apiward/apiward.app.tmp",
-                ],
-            ),
-            run(
-                "/bin/chmod",
-                &[
-                    "-R",
-                    "go-w,ug-s",
-                    "/usr/local/libexec/apiward/apiward.app.tmp",
-                ],
-            ),
-            Step::CheckBundle(p("/usr/local/libexec/apiward/apiward.app.tmp")),
+            chmod(),
+            Step::CheckBundle(p(TMP)),
             Step::Remove(p("/usr/local/libexec/apiward/apiward.app")),
             run(
                 "/bin/mv",
