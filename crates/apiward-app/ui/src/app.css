@@ -1,10 +1,225 @@
+/* Shared look for the window. The CSP allows no inline styles, so every
+   style lives here or in a component's <style> block. */
+
 :root {
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
   font-size: 13px;
   color-scheme: light dark;
+
+  --text: #1d1d1f;
+  --muted: #6e6e73;
+  --bg: #ffffff;
+  --sidebar-bg: #f5f5f7;
+  --sidebar-border: #e0e0e5;
+  --nav-active: #dcdce1;
+  --border: #e0e0e5;
+  --row-border: #ececf0;
+  --head-bg: #fafafa;
+  --control-border: #d2d2d7;
+  --control-bg: #ffffff;
+  --accent: #0a64d8;
+  --on-accent: #ffffff;
+  --link: #0a5bc4;
+  --link-hover: #08408a;
+  --danger-text: #a3241a;
+  --danger-border: #e8b4ae;
+  --banner-bg: #fff7eb;
+  --banner-border: #f3cf9a;
+
+  --badge-danger-bg: #fde8e6;
+  --badge-danger-fg: #a3241a;
+  --badge-warn-bg: #fff1dc;
+  --badge-warn-fg: #8a4600;
+  --badge-ok-bg: #e6f4ea;
+  --badge-ok-fg: #1b6b32;
+  --badge-neutral-bg: #f0f0f3;
+  --badge-neutral-fg: #4a4a4f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #f5f5f7;
+    --muted: #a1a1a6;
+    --bg: #1e1e1e;
+    --sidebar-bg: #2a2a2c;
+    --sidebar-border: #3a3a3c;
+    --nav-active: #3d3d41;
+    --border: #3a3a3c;
+    --row-border: #333336;
+    --head-bg: #252527;
+    --control-border: #4a4a4e;
+    --control-bg: #2c2c2e;
+    --accent: #0a64d8;
+    --on-accent: #ffffff;
+    --link: #5aa2ff;
+    --link-hover: #8cbcff;
+    --danger-text: #ff8a7f;
+    --danger-border: #7a3530;
+    --banner-bg: #3a2c14;
+    --banner-border: #6b5020;
+
+    --badge-danger-bg: #4a1f1c;
+    --badge-danger-fg: #ff9a8f;
+    --badge-warn-bg: #45320f;
+    --badge-warn-fg: #ffc46b;
+    --badge-ok-bg: #173823;
+    --badge-ok-fg: #7fd69a;
+    --badge-neutral-bg: #3a3a3e;
+    --badge-neutral-fg: #c7c7cc;
+  }
+}
+
+html,
+body,
+#app {
+  height: 100%;
 }
 
 body {
   margin: 0;
-  padding: 16px;
+  color: var(--text);
+  background: var(--bg);
+}
+
+a {
+  color: var(--link);
+}
+a:hover {
+  color: var(--link-hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* Buttons, and links that look like buttons. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--control-bg);
+  color: var(--text);
+  font: inherit;
+  text-decoration: none;
+  cursor: default;
+  white-space: nowrap;
+}
+.btn:hover {
+  color: var(--text);
+}
+.btn:disabled {
+  opacity: 0.55;
+}
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.btn-primary:hover {
+  color: var(--on-accent);
+}
+.btn-danger {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+.btn-danger:hover {
+  color: var(--danger-text);
+}
+.btn-link {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  cursor: default;
+}
+.btn-link:hover {
+  color: var(--link-hover);
+}
+
+/* Status badges. */
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tone-danger {
+  background: var(--badge-danger-bg);
+  color: var(--badge-danger-fg);
+}
+.tone-warn {
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-fg);
+}
+.tone-ok {
+  background: var(--badge-ok-bg);
+  color: var(--badge-ok-fg);
+}
+.tone-neutral {
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-fg);
+}
+
+/* Bordered tables (key list, call log). */
+.table-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.table-box table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.table-box thead {
+  background: var(--head-bg);
+  color: var(--muted);
+  font-size: 12px;
+}
+.table-box th {
+  font-weight: 600;
+  text-align: left;
+  padding: 9px 8px;
+}
+.table-box td {
+  padding: 10px 8px;
+  border-top: 1px solid var(--row-border);
+}
+.table-box th:first-child,
+.table-box td:first-child {
+  padding-left: 12px;
+}
+.table-box th:last-child,
+.table-box td:last-child {
+  padding-right: 12px;
+}
+
+.error-text {
+  color: var(--danger-text);
 }

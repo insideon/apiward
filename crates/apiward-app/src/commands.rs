@@ -4,12 +4,13 @@
 //! are moved (never cloned) into the blocking closure, so they are wiped when
 //! the request is dropped. No command returns a key or a placeholder token.
 //!
-//! Every command is an `async fn` that runs its body with `blocking`
-//! (`spawn_blocking`): a socket call can wait 30 s and `Check` up to 10 min,
-//! which must neither freeze the UI thread nor tie up an async runtime worker.
+//! Every command that does I/O is an `async fn` that runs its body with
+//! `blocking` (`spawn_blocking`): a socket call can wait 30 s and `Check` up
+//! to 10 min, which must neither freeze the UI thread nor tie up an async
+//! runtime worker. `take_pending_route` only reads a mutex, so it is sync.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use apiward_core::calllog::CallRecord;
 use apiward_core::ipc::ExpiryEdit;
@@ -280,4 +281,41 @@ pub async fn get_launch_at_login() -> Result<Option<bool>, String> {
 #[tauri::command]
 pub async fn set_launch_at_login(on: bool) -> Result<(), String> {
     blocking(move || crate::login::set_launch_at_login(on)).await
+}
+
+/// The last route sent with the `navigate` event. The event can fire before
+/// the page has loaded and is then lost, so the page takes this on mount.
+#[derive(Debug, Default)]
+pub struct PendingRoute(Mutex<Option<String>>);
+
+impl PendingRoute {
+    /// Replaces any route not taken yet.
+    pub fn store(&self, route: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(route.to_string());
+    }
+
+    /// Returns the stored route and clears it.
+    pub fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+#[tauri::command]
+pub fn take_pending_route(pending: State<'_, PendingRoute>) -> Option<String> {
+    pending.take()
+}
+
+#[cfg(test)]
+mod pending_route_tests {
+    use super::PendingRoute;
+
+    #[test]
+    fn store_overwrites_and_take_clears() {
+        let p = PendingRoute::default();
+        assert_eq!(p.take(), None);
+        p.store("#/keys");
+        p.store("#/keys/openai%2Fprod");
+        assert_eq!(p.take().as_deref(), Some("#/keys/openai%2Fprod"));
+        assert_eq!(p.take(), None);
+    }
 }

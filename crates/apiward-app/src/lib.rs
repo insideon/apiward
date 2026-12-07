@@ -76,6 +76,8 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn open_at(app: &AppHandle, route: &str) {
+    // Kept for a page that has not loaded yet and so misses the event.
+    app.state::<commands::PendingRoute>().store(route);
     show_main_window(app);
     let _ = app.emit_to(MAIN_WINDOW, NAVIGATE, route);
 }
@@ -130,6 +132,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(daemon)
         .manage(Rescan(rescan))
+        .manage(commands::PendingRoute::default())
         // Rust-side only; capabilities grant the webview none of their commands.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -160,6 +163,7 @@ pub fn run() {
             commands::set_settings,
             commands::get_launch_at_login,
             commands::set_launch_at_login,
+            commands::take_pending_route,
         ])
         .setup(|app| {
             // Menu bar only: no Dock icon.

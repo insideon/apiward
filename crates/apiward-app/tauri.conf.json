@@ -15,8 +15,10 @@
       {
         "label": "main",
         "title": "apiward",
-        "width": 760,
-        "height": 520,
+        "width": 900,
+        "height": 600,
+        "minWidth": 720,
+        "minHeight": 480,
         "visible": false,
         "resizable": true
       }

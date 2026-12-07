@@ -123,3 +123,42 @@ export function callLog(opts: {
 export function stats(days: number): Promise<KeyStats[]> {
   return invoke<KeyStats[]>("stats", { days });
 }
+
+export function checkKeys(name?: string): Promise<[string, CheckRecord][]> {
+  return invoke<[string, CheckRecord][]>("check_keys", { name: name ?? null });
+}
+
+/** Returns false when the project was not linked. */
+export function unlinkProject(name: string, project: string): Promise<boolean> {
+  return invoke<boolean>("unlink_project", { name, project });
+}
+
+export function markOldKeyRevoked(name: string): Promise<void> {
+  return invoke<void>("mark_old_key_revoked", { name });
+}
+
+/** Rust opens the built-in service's own key page; the webview passes no URL. */
+export function openIssuePage(service: string): Promise<void> {
+  return invoke<void>("open_issue_page", { service });
+}
+
+export interface NotifySettings {
+  expiry: boolean;
+  rejected: boolean;
+  rate_limit: boolean;
+  unusual: boolean;
+}
+
+export interface Settings {
+  notify: NotifySettings;
+  auto_check: boolean;
+}
+
+export function getSettings(): Promise<Settings> {
+  return invoke<Settings>("get_settings");
+}
+
+/** The route last sent with `navigate`, if the page missed it; cleared once read. */
+export function takePendingRoute(): Promise<string | null> {
+  return invoke<string | null>("take_pending_route");
+}

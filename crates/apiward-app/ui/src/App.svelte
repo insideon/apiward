@@ -1,93 +1,99 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { listKeys, type KeyStatus, type KeyView } from "./lib/api";
+  import { listen } from "@tauri-apps/api/event";
+  import { takePendingRoute } from "./lib/api";
+  import { routeOf, type Route } from "./lib/format";
+  import { daemon } from "./lib/problem.svelte";
+  import Sidebar from "./components/Sidebar.svelte";
+  import Placeholder from "./components/Placeholder.svelte";
+  import Keys from "./pages/Keys.svelte";
+  import KeyDetail from "./pages/KeyDetail.svelte";
+  import CallLog from "./pages/CallLog.svelte";
+  import Problem from "./pages/Problem.svelte";
 
-  let keys = $state<KeyView[]>([]);
-  let error = $state<string | null>(null);
-  let loading = $state(true);
+  let hash = $state(location.hash);
+  const route: Route = $derived(routeOf(hash));
+  /** Remounts the page when the route or the daemon state changes. */
+  const pageKey = $derived(`${hash}|${daemon.generation}`);
 
-  function statusText(s: KeyStatus): string {
-    switch (s.kind) {
-      case "ok":
-        return "OK";
-      case "expiring_soon":
-        return s.days === 0 ? "Expires today" : `Expires in ${s.days} d`;
-      case "expired":
-        return "Expired";
-      case "rejected":
-        return "Rejected";
-      case "check_failed":
-        return "Check failed";
-      case "unchecked":
-        return "Not checked";
+  function go(next: string) {
+    if (location.hash === next) {
+      hash = next;
+    } else {
+      location.hash = next;
     }
   }
 
-  async function refresh() {
-    loading = true;
-    try {
-      keys = await listKeys();
-      error = null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      loading = false;
-    }
-  }
+  onMount(() => {
+    const onHash = () => (hash = location.hash);
+    window.addEventListener("hashchange", onHash);
+    if (!location.hash) history.replaceState(null, "", "#/keys");
+    hash = location.hash;
 
-  onMount(refresh);
+    // Listen first, then pick up a route sent before the page loaded.
+    let unlisten: (() => void) | null = null;
+    let stopped = false;
+    void listen<string>("navigate", (e) => {
+      go(e.payload);
+      // Already delivered; drop the copy kept for a page that was not loaded.
+      void takePendingRoute().catch(() => {});
+    }).then((un) => {
+      if (stopped) un();
+      else unlisten = un;
+    });
+    void takePendingRoute()
+      .then((r) => {
+        if (r) go(r);
+      })
+      .catch(() => {});
+
+    return () => {
+      stopped = true;
+      window.removeEventListener("hashchange", onHash);
+      unlisten?.();
+    };
+  });
 </script>
 
-<main>
-  <h1>apiward</h1>
-  {#if error}
-    <p class="error">{error}</p>
-  {:else if loading}
-    <p>Loading…</p>
-  {:else if keys.length === 0}
-    <p>No keys yet.</p>
-  {:else}
-    <table>
-      <thead>
-        <tr>
-          <th>Key</th>
-          <th>Status</th>
-          <th>Ends in</th>
-          <th>Projects</th>
-          <th>Last 4</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each keys as k (k.name)}
-          <tr>
-            <td>{k.name}</td>
-            <td>{statusText(k.status)}</td>
-            <td>{k.days_left === null ? "—" : `${k.days_left} d`}</td>
-            <td>{k.projects}</td>
-            <td>…{k.hint}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  {/if}
-</main>
+{#if daemon.problem !== null}
+  <Problem message={daemon.problem} />
+{:else}
+  <div class="layout">
+    <Sidebar {route} />
+    <main class="main">
+      {#key pageKey}
+        {#if route.page === "keys"}
+          <Keys />
+        {:else if route.page === "key"}
+          <KeyDetail name={route.name} />
+        {:else if route.page === "log"}
+          <CallLog />
+        {:else if route.page === "settings"}
+          <Placeholder title="Settings" />
+        {:else if route.page === "add"}
+          <Placeholder title="Add a key" />
+        {:else if route.page === "rotate"}
+          <Placeholder title="Rotate key" keyName={route.name} />
+        {:else if route.page === "link"}
+          <Placeholder title="Link a project" keyName={route.name} />
+        {:else if route.page === "edit"}
+          <Placeholder title="Edit key" keyName={route.name} />
+        {:else if route.page === "remove"}
+          <Placeholder title="Remove key" keyName={route.name} />
+        {/if}
+      {/key}
+    </main>
+  </div>
+{/if}
 
 <style>
-  h1 {
-    font-size: 15px;
-    margin: 0 0 12px;
+  .layout {
+    display: flex;
+    height: 100%;
   }
-  table {
-    border-collapse: collapse;
-    width: 100%;
-  }
-  th,
-  td {
-    text-align: left;
-    padding: 4px 8px;
-    border-bottom: 1px solid rgba(128, 128, 128, 0.3);
-  }
-  .error {
-    color: #c62828;
+  .main {
+    flex-grow: 1;
+    min-width: 0;
+    overflow: auto;
   }
 </style>
