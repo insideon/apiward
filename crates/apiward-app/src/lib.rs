@@ -216,4 +216,19 @@ mod tests {
         assert_eq!(activation_route(Some(&old), now), "#/keys");
         assert_eq!(activation_route(None, now), "#/keys");
     }
+
+    /// The installer and the LaunchAgent run `APP_EXECUTABLE`; the bundle's
+    /// executable is named by `mainBinaryName` in tauri.conf.json.
+    #[test]
+    fn bundle_executable_matches_installer() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json");
+        let conf: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let expected = std::path::Path::new(apiward_core::platform::macos::APP_EXECUTABLE)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(conf["mainBinaryName"].as_str(), Some(expected));
+    }
 }

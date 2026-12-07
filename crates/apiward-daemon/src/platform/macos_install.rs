@@ -27,7 +27,7 @@ pub const APP_PATH: &str = "/usr/local/libexec/apiward/apiward.app";
 /// Staging copy of the app bundle; renamed to `APP_PATH` once it is root-owned.
 pub const APP_TMP_PATH: &str = "/usr/local/libexec/apiward/apiward.app.tmp";
 /// Executable inside an app bundle.
-pub const APP_EXECUTABLE: &str = "Contents/MacOS/apiward";
+pub const APP_EXECUTABLE: &str = apiward_core::platform::macos::APP_EXECUTABLE;
 /// launchd label of the app's per-user LaunchAgent.
 pub const AGENT_LABEL: &str = apiward_core::platform::macos::APP_AGENT_LABEL;
 /// LaunchAgent plist of the app.
@@ -1741,6 +1741,17 @@ mod tests {
         let alias = root.join("alias.app");
         std::os::unix::fs::symlink(&good, &alias).unwrap();
         assert_eq!(validate_app_bundle(&alias).unwrap(), good);
+    }
+
+    /// Validates the bundle the Tauri CLI actually builds. Build it first, then:
+    /// `(cd crates/apiward-app && npm --prefix ui exec -- tauri build)`
+    /// `cargo test -p apiward-daemon real_tauri_bundle -- --ignored`
+    #[test]
+    #[ignore = "needs a bundle built by `tauri build`"]
+    fn real_tauri_bundle_passes_validation() {
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/release/bundle/macos/apiward.app");
+        validate_app_bundle(&bundle).unwrap();
     }
 
     /// Records every call; commands succeed unless their program is in `fail`.

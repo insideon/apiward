@@ -13,6 +13,10 @@ pub const APP_AGENT_LABEL: &str = "dev.apiward.app";
 /// LaunchAgent plist the installer writes for the menu bar app.
 pub const APP_AGENT_PLIST: &str = "/Library/LaunchAgents/dev.apiward.app.plist";
 
+/// Executable inside the app bundle, relative to the `.app` folder. The Tauri
+/// config's `mainBinaryName` must match its file name.
+pub const APP_EXECUTABLE: &str = "Contents/MacOS/apiward";
+
 /// Whether `launchctl print-disabled gui/{uid}` output leaves the app agent
 /// enabled: true unless its line says `disabled` (or `true`, as older macOS
 /// printed).
