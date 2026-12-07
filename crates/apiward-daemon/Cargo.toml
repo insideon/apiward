@@ -21,8 +21,6 @@ futures-util.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 clap.workspace = true
-rpassword.workspace = true
-comfy-table.workspace = true
 nix.workspace = true
 chacha20poly1305.workspace = true
 
@@ -37,8 +35,3 @@ wiremock.workspace = true
 [[bin]]
 name = "apiward-daemon"
 path = "src/main.rs"
-
-# Temporary: the user commands until the menu bar app replaces them.
-[[bin]]
-name = "aw"
-path = "src/bin/aw.rs"

@@ -1,4 +1,4 @@
-//! `.env` link helpers shared by the `aw` CLI and the menu bar app.
+//! `.env` link helpers used by the menu bar app.
 
 use std::path::{Path, PathBuf};
 

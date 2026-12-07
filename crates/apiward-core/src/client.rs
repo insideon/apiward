@@ -1,4 +1,4 @@
-//! The management-socket client shared by the `aw` CLI and the menu bar app.
+//! The management-socket client used by the menu bar app.
 //! Every request goes through `ipc::send_checked`, so nothing is sent before
 //! the peer is confirmed to be the `_apiward` account.
 

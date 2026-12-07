@@ -6,7 +6,6 @@ pub use apiward_core::{client, clipboard, dotenv, ipc, link, model, paths, servi
 
 pub mod calllog;
 pub mod check;
-pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod meta_store;

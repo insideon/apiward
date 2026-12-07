@@ -3,13 +3,12 @@
 //! prompts and printing; what actually happens is decided by
 //! `platform::macos_install`.
 
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
 
-use apiward_daemon::cli::{CliResult, prompt_line};
 use apiward_daemon::config::{ConfigError, DaemonConfig};
 use apiward_daemon::platform::macos_install::{
     self, InstallError, LABEL, install_steps, merged_config, parse_dscl_ids, plan_account,
@@ -17,6 +16,23 @@ use apiward_daemon::platform::macos_install::{
 };
 use apiward_daemon::platform::macos_runner::SystemRunner;
 use apiward_daemon::platform::{self, service_account, system_paths};
+
+type CliResult<T = ()> = Result<T, String>;
+
+/// Prints the prompt and reads one line from stdin (trailing whitespace trimmed).
+fn prompt_line(question: &str) -> CliResult<String> {
+    print!("{question}");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    let n = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read input: {e}"))?;
+    if n == 0 {
+        return Err("input ended".into());
+    }
+    Ok(line.trim().to_string())
+}
 
 const NOT_ROOT_INSTALL: &str = "apiward-daemon install must be run with sudo";
 const NOT_ROOT_UNINSTALL: &str = "apiward-daemon uninstall must be run with sudo";
