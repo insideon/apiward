@@ -1,7 +1,8 @@
-//! The background check: right after start and every 15 minutes (or at once
-//! when the window changed a key), on a thread of its own, it reads the keys
-//! and stats, runs the daily auto check, sends due notices and refreshes the
-//! menu bar. `tick` is one round and does not depend on Tauri.
+//! The background check: right after start, 3 minutes later, then every 15
+//! minutes (or at once when the window changed a key), on a thread of its own,
+//! it reads the keys and stats, runs the daily auto check (never in the first
+//! 3 minutes after start), sends due notices and refreshes the menu bar.
+//! `tick` is one round and does not depend on Tauri.
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -26,6 +27,9 @@ use crate::views;
 
 /// How often the background round runs.
 pub const INTERVAL: StdDuration = StdDuration::from_secs(15 * 60);
+/// The auto check waits this long after the app starts, so logging in is not
+/// slowed by calls to every service.
+pub const START_DELAY: StdDuration = StdDuration::from_secs(3 * 60);
 /// Signals arriving within this long after the first are handled together.
 const COALESCE: StdDuration = StdDuration::from_millis(500);
 /// Days of stats: today and the 7 days before it.
@@ -49,16 +53,27 @@ fn list(d: &dyn Daemon) -> Result<Vec<KeyMeta>, String> {
 }
 
 /// One round. Any daemon error gives a problem summary, no notices and an
-/// unchanged `state`.
+/// unchanged `state`. `started` is when the app started.
 pub fn tick(
     d: &dyn Daemon,
     state: &mut State,
     settings: &Settings,
     now: DateTime<Utc>,
+    started: DateTime<Utc>,
 ) -> TickResult {
     // Expiry dates are calendar dates the user typed, so "today" is local.
     let today = now.with_timezone(&Local).date_naive();
-    tick_at(d, state, settings, now, today)
+    tick_at(d, state, settings, now, started, today)
+}
+
+/// How long the scheduler waits before the next round: until `START_DELAY`
+/// after start (when the first auto check may run), then `INTERVAL`.
+pub fn next_wait(started: DateTime<Utc>, now: DateTime<Utc>) -> StdDuration {
+    let first_check = started + Duration::from_std(START_DELAY).unwrap_or_default();
+    match (first_check - now).to_std() {
+        Ok(left) if !left.is_zero() => left.min(INTERVAL),
+        _ => INTERVAL,
+    }
 }
 
 /// `tick` with the local date given, so tests do not depend on the time zone.
@@ -67,9 +82,10 @@ fn tick_at(
     state: &mut State,
     settings: &Settings,
     now: DateTime<Utc>,
+    started: DateTime<Utc>,
     today: NaiveDate,
 ) -> TickResult {
-    match try_tick(d, state, settings, now, today) {
+    match try_tick(d, state, settings, now, started, today) {
         Ok((next, summary, notices)) => {
             *state = next;
             TickResult {
@@ -91,6 +107,7 @@ fn try_tick(
     state: &State,
     settings: &Settings,
     now: DateTime<Utc>,
+    started: DateTime<Utc>,
     today: NaiveDate,
 ) -> Result<(State, TraySummary, Vec<Notice>), String> {
     // The daemon counts stats days in UTC.
@@ -100,9 +117,11 @@ fn try_tick(
     let mut keys = list(d)?;
     let stats: Vec<KeyStats> = api::stats(d, STATS_DAYS)?;
 
-    let check_due = next
-        .last_auto_check
-        .is_none_or(|at| now - at >= Duration::hours(24));
+    let start_delay_over = now - started >= Duration::from_std(START_DELAY).unwrap_or_default();
+    let check_due = start_delay_over
+        && next
+            .last_auto_check
+            .is_none_or(|at| now - at >= Duration::hours(24));
     if settings.auto_check && check_due {
         api::check_keys(d, None)?;
         next.last_auto_check = Some(now);
@@ -181,6 +200,7 @@ pub fn spawn(app: AppHandle, daemon: Arc<dyn Daemon>, rx: Receiver<()>) {
 }
 
 fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
+    let started = Utc::now();
     // Another user's login started the app, but the daemon serves only its
     // allowed users. Quit quietly with 0: the LaunchAgent restarts the app
     // only after an unsuccessful exit.
@@ -190,11 +210,11 @@ fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
     }
     loop {
         // A bug in one round must not end the background check.
-        let round = std::panic::catch_unwind(AssertUnwindSafe(|| run_once(app, daemon)));
+        let round = std::panic::catch_unwind(AssertUnwindSafe(|| run_once(app, daemon, started)));
         if round.is_err() {
             eprintln!("apiward: the background check failed; it will run again");
         }
-        match rx.recv_timeout(INTERVAL) {
+        match rx.recv_timeout(next_wait(started, Utc::now())) {
             Ok(()) => {
                 // A burst of changes gives one round.
                 std::thread::sleep(COALESCE);
@@ -207,14 +227,14 @@ fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
     }
 }
 
-fn run_once(app: &AppHandle, daemon: &dyn Daemon) {
+fn run_once(app: &AppHandle, daemon: &dyn Daemon, started: DateTime<Utc>) {
     let settings = crate::commands::settings_path(app)
         .map(|p| Settings::load(&p))
         .unwrap_or_default();
     let shared = app.state::<SharedState>();
     let before = lock(&shared.0).clone();
     let mut after = before.clone();
-    let result = tick(daemon, &mut after, &settings, Utc::now());
+    let result = tick(daemon, &mut after, &settings, Utc::now(), started);
 
     if result.ok {
         // The window may have taken `last_notice_key` meanwhile; keep that
@@ -272,6 +292,43 @@ mod tests {
         "2026-12-04T03:00:00Z".parse().unwrap()
     }
 
+    /// App start, long enough before `now()` that the start delay is over.
+    fn started() -> DateTime<Utc> {
+        now() - Duration::hours(1)
+    }
+
+    #[test]
+    fn first_auto_check_waits_three_minutes_after_start() {
+        let fake = FakeDaemon::new(vec![
+            Ok(Response::Keys(vec![])),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Keys(vec![])),
+            Ok(Response::Stats(vec![])),
+            Ok(Response::Checked(vec![])),
+            Ok(Response::Keys(vec![])),
+        ]);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let start = now();
+
+        // The round at start lists and updates the menu bar, but does not check.
+        let first = tick(&fake, &mut state, &settings, start, start);
+        assert!(first.ok);
+        assert_eq!(state.last_auto_check, None);
+        assert_eq!(next_wait(start, start), StdDuration::from_secs(180));
+        let soon = start + Duration::seconds(100);
+        assert_eq!(next_wait(start, soon), StdDuration::from_secs(80));
+
+        let later = start + Duration::minutes(3);
+        assert_eq!(next_wait(start, later), INTERVAL);
+        assert!(tick(&fake, &mut state, &settings, later, start).ok);
+        assert_eq!(state.last_auto_check, Some(later));
+        assert_eq!(
+            fake.ops(),
+            ["list", "stats", "list", "stats", "check", "list"]
+        );
+    }
+
     fn rejected() -> Response {
         Response::Keys(vec![meta("stripe/live", None, Some(CheckStatus::Invalid))])
     }
@@ -291,7 +348,7 @@ mod tests {
         let mut state = State::default();
         let settings = Settings::default();
 
-        let first = tick(&fake, &mut state, &settings, now());
+        let first = tick(&fake, &mut state, &settings, now(), started());
         assert!(first.ok);
         assert_eq!(
             first.notices,
@@ -308,7 +365,7 @@ mod tests {
         assert_eq!(state.sent.ids.len(), 1);
 
         let later = now() + Duration::minutes(15);
-        let second = tick(&fake, &mut state, &settings, later);
+        let second = tick(&fake, &mut state, &settings, later, started());
         assert!(second.ok);
         assert!(second.notices.is_empty());
         assert_eq!(
@@ -366,7 +423,14 @@ mod tests {
         };
         let mut state = State::default();
 
-        let first = tick_at(&fake, &mut state, &settings, now, local);
+        let first = tick_at(
+            &fake,
+            &mut state,
+            &settings,
+            now,
+            now - Duration::hours(1),
+            local,
+        );
         assert_eq!(
             first.notices,
             vec![Notice::RateLimited {
@@ -381,7 +445,14 @@ mod tests {
                 .get("ratelimit:openai/prod:/p/shop:2026-12-04"),
             Some(&utc)
         );
-        let second = tick_at(&fake, &mut state, &settings, now, local);
+        let second = tick_at(
+            &fake,
+            &mut state,
+            &settings,
+            now,
+            now - Duration::hours(1),
+            local,
+        );
         assert!(second.ok);
         assert!(second.notices.is_empty());
     }
@@ -403,14 +474,14 @@ mod tests {
             ..Default::default()
         };
         let mut state = State::default();
-        assert!(tick(&fake, &mut state, &off, now()).ok);
+        assert!(tick(&fake, &mut state, &off, now(), started()).ok);
         assert_eq!(state.last_auto_check, None);
 
         let on = Settings::default();
         state.last_auto_check = Some(now() - Duration::hours(23));
-        assert!(tick(&fake, &mut state, &on, now()).ok);
+        assert!(tick(&fake, &mut state, &on, now(), started()).ok);
         state.last_auto_check = Some(now() - Duration::hours(24));
-        assert!(tick(&fake, &mut state, &on, now()).ok);
+        assert!(tick(&fake, &mut state, &on, now(), started()).ok);
         assert_eq!(state.last_auto_check, Some(now()));
         assert_eq!(fake.ops().iter().filter(|o| *o == "check").count(), 1);
     }
@@ -421,7 +492,7 @@ mod tests {
         let settings = Settings::default();
 
         let fake = FakeDaemon::new(vec![Err(ClientError::NotRunning)]);
-        let r = tick(&fake, &mut state, &settings, now());
+        let r = tick(&fake, &mut state, &settings, now(), started());
         assert!(!r.ok);
         assert!(r.notices.is_empty());
         assert_eq!(
@@ -438,7 +509,7 @@ mod tests {
             Ok(Response::Stats(vec![])),
             Ok(Response::error("check failed")),
         ]);
-        let r = tick(&fake, &mut state, &settings, now());
+        let r = tick(&fake, &mut state, &settings, now(), started());
         assert!(!r.ok);
         assert!(r.notices.is_empty());
         assert_eq!(r.summary.problem.as_deref(), Some("check failed"));
@@ -461,7 +532,7 @@ mod tests {
             auto_check: false,
             ..Default::default()
         };
-        let r = tick(&fake, &mut state, &settings, now());
+        let r = tick(&fake, &mut state, &settings, now(), started());
         assert_eq!(r.notices.len(), 3);
         assert!(matches!(r.notices[2], Notice::More { count: 2 }));
         assert_eq!(state.last_notice_key, Some(("svc/a".to_string(), now())));
