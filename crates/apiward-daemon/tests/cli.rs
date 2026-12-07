@@ -55,6 +55,6 @@ fn install_refuses_debug_build() {
         .assert()
         .code(1)
         .stderr(predicates::str::contains(
-            "apiward-daemon install needs a release build (cargo build --release)",
+            "apiward-daemon install needs a release build (cargo build --release -p apiward-daemon)",
         ));
 }

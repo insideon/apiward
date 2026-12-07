@@ -36,7 +36,8 @@ fn prompt_line(question: &str) -> CliResult<String> {
 
 const NOT_ROOT_INSTALL: &str = "apiward-daemon install must be run with sudo";
 const NOT_ROOT_UNINSTALL: &str = "apiward-daemon uninstall must be run with sudo";
-const NOT_RELEASE: &str = "apiward-daemon install needs a release build (cargo build --release)";
+const NOT_RELEASE: &str =
+    "apiward-daemon install needs a release build (cargo build --release -p apiward-daemon)";
 const APP_INSTALLED: &str =
     "apiward app installed at /usr/local/libexec/apiward/apiward.app and starts at login.";
 const APP_LOOK: &str = "Look for the key icon in the menu bar.";
@@ -209,22 +210,27 @@ fn run_uninstall(purge: bool) -> CliResult {
     let sudo_uid = sudo_uid_from(env_sudo_uid().as_deref());
     macos_install::execute(&uninstall_steps(purge, sudo_uid), &mut SystemRunner)
         .map_err(|e| install_error(e, "uninstall"))?;
-    if purge {
-        println!(
-            "uninstalled. All apiward data and the {} account were removed.",
-            service_account()
-        );
-    } else {
-        println!(
-            "uninstalled. Data in {} was kept; use --purge to delete it.",
-            system_paths().data_dir.display()
-        );
-    }
-    // Without SUDO_UID no GUI session's app was stopped.
-    if sudo_uid.is_none() {
-        println!("{OTHER_USERS_KEEP_APP}");
+    for line in uninstall_lines(purge) {
+        println!("{line}");
     }
     Ok(())
+}
+
+/// What uninstall prints once it is done. Other users' GUI sessions are never
+/// touched, so the note about their running apps is always printed.
+fn uninstall_lines(purge: bool) -> Vec<String> {
+    let done = if purge {
+        format!(
+            "uninstalled. All apiward data and the {} account were removed.",
+            service_account()
+        )
+    } else {
+        format!(
+            "uninstalled. Data in {} was kept; use --purge to delete it.",
+            system_paths().data_dir.display()
+        )
+    };
+    vec![done, OTHER_USERS_KEEP_APP.to_string()]
 }
 
 fn install_error(e: InstallError, what: &str) -> String {
@@ -285,6 +291,20 @@ mod tests {
             assert_eq!(sudo_uid_from(bad), None, "{bad:?}");
         }
         assert_eq!(sudo_uid_from(Some("501")), Some(501));
+    }
+
+    #[test]
+    fn not_release_names_the_daemon_build() {
+        assert!(NOT_RELEASE.contains("cargo build --release -p apiward-daemon"));
+    }
+
+    #[test]
+    fn uninstall_always_mentions_other_users() {
+        for purge in [false, true] {
+            let lines = uninstall_lines(purge);
+            assert_eq!(lines.last().map(String::as_str), Some(OTHER_USERS_KEEP_APP));
+        }
+        assert!(uninstall_lines(false)[0].contains("--purge"));
     }
 
     #[test]
