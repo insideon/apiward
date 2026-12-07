@@ -1,6 +1,6 @@
 //! The apiward menu bar app. The webview gets the app commands below and no
-//! plugin permissions: the dialog, opener and notification plugins are used
-//! from Rust only.
+//! plugin permissions: the dialog, opener, notification and single-instance
+//! plugins are used from Rust only.
 //! Every daemon request goes through `apiward_core::client`, which checks the
 //! socket peer first.
 
@@ -133,6 +133,11 @@ pub fn run() {
         .manage(daemon)
         .manage(Rescan(rescan))
         .manage(commands::PendingRoute::default())
+        // Registered first, as the plugin requires: a second launch (another
+        // `open` of the bundle) exits and shows this instance's window instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            open_after_activation(app)
+        }))
         // Rust-side only; capabilities grant the webview none of their commands.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
