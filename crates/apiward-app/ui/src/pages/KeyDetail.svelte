@@ -22,10 +22,19 @@
     shortDate,
     shortPath,
   } from "../lib/format";
+  import EditDialog from "../components/EditDialog.svelte";
   import ErrorNote from "../components/ErrorNote.svelte";
+  import LinkDialog from "../components/LinkDialog.svelte";
+  import RemoveDialog from "../components/RemoveDialog.svelte";
   import StatusBadge from "../components/StatusBadge.svelte";
 
-  let { name }: { name: string } = $props();
+  type DialogAction = "edit" | "remove" | "link";
+
+  /** `dialog` comes from the route (`#/keys/{name}/edit` and so on). */
+  let { name, dialog = null }: { name: string; dialog?: DialogAction | null } = $props();
+
+  /** The links that open each dialog; focus returns to them on close. */
+  const openers: Partial<Record<DialogAction, HTMLElement>> = $state({});
 
   let detail = $state<KeyDetail | null>(null);
   let calls = $state<CallRecord[]>([]);
@@ -83,6 +92,12 @@
     return d.toDateString() === now.toDateString() ? clock(d) : `${shortDate(d, now)} ${clock(d)}`;
   }
 
+  /** Closes a dialog: focus goes back to its opener, the route back to the key. */
+  function closeDialog(action: DialogAction) {
+    openers[action]?.focus();
+    location.replace(keyHref(name));
+  }
+
   // The app remounts this page for each key, so one load on mount is enough.
   onMount(load);
 </script>
@@ -129,9 +144,9 @@
         {busy === "check" ? "Checking…" : "Check now"}
       </button>
       <a href={keyHref(name, "rotate")} class="btn">Rotate key</a>
-      <a href={keyHref(name, "link")} class="btn">Link a project</a>
-      <a href={keyHref(name, "edit")} class="btn">Edit</a>
-      <a href={keyHref(name, "remove")} class="btn btn-danger">Remove</a>
+      <a bind:this={openers.link} href={keyHref(name, "link")} class="btn">Link a project</a>
+      <a bind:this={openers.edit} href={keyHref(name, "edit")} class="btn">Edit</a>
+      <a bind:this={openers.remove} href={keyHref(name, "remove")} class="btn btn-danger">Remove</a>
     </div>
 
     <ErrorNote message={actionError ?? loadError} />
@@ -230,6 +245,19 @@
         {/if}
       </section>
     </div>
+
+    {#if dialog === "edit"}
+      <EditDialog {meta} onclose={() => closeDialog("edit")} ondone={load} />
+    {:else if dialog === "link"}
+      <LinkDialog {name} onclose={() => closeDialog("link")} ondone={load} />
+    {:else if dialog === "remove"}
+      <RemoveDialog
+        {name}
+        {projects}
+        onclose={() => closeDialog("remove")}
+        onremoved={() => (location.hash = "#/keys")}
+      />
+    {/if}
   {/if}
 </section>
 

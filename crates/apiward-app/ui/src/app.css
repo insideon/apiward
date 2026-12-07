@@ -223,3 +223,53 @@ h2 {
 .error-text {
   color: var(--danger-text);
 }
+
+/* Form fields. */
+.input {
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--control-bg);
+  color: var(--text);
+  font: inherit;
+  padding: 0 8px;
+}
+textarea.input {
+  height: auto;
+  padding: 6px 8px;
+  resize: vertical;
+}
+.input:disabled {
+  opacity: 0.55;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: 130px 1fr;
+  column-gap: 14px;
+  row-gap: 12px;
+  align-items: center;
+  max-width: 560px;
+}
+.form-grid > label {
+  font-weight: 600;
+}
+.optional {
+  font-weight: 400;
+  color: var(--muted);
+}
+.form-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.small-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}

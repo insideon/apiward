@@ -137,6 +137,84 @@ export function markOldKeyRevoked(name: string): Promise<void> {
   return invoke<void>("mark_old_key_revoked", { name });
 }
 
+// ---- Forms -------------------------------------------------------------------
+// Tauri maps the Rust arguments' snake_case names to camelCase (`issued_at` is
+// sent as `issuedAt`); api.test.ts pins the keys. The secret is passed straight
+// through to `invoke` and never kept here.
+
+/** On the wire: `"keep"`, `"clear"` or `{ set: "YYYY-MM-DD" }`. */
+export type ExpiryEdit = "keep" | "clear" | { set: string };
+
+export function addKey(input: {
+  service: string;
+  label: string;
+  secret: string;
+  issuedAt: string;
+  expiresAt: string | null;
+  memo: string;
+}): Promise<void> {
+  return invoke<void>("add_key", {
+    service: input.service,
+    label: input.label,
+    secret: input.secret,
+    issuedAt: input.issuedAt,
+    expiresAt: input.expiresAt,
+    memo: input.memo,
+  });
+}
+
+export interface RotateDone {
+  /** Projects linked before the rotation; they keep their placeholders. */
+  projects: number;
+}
+
+export function rotateKey(name: string, secret: string, expiresAt: string | null): Promise<RotateDone> {
+  return invoke<RotateDone>("rotate_key", { name, secret, expiresAt });
+}
+
+/** `null` leaves a field as it is. */
+export function editKey(
+  name: string,
+  edit: { issuedAt: string | null; expiresAt: ExpiryEdit; memo: string | null },
+): Promise<void> {
+  return invoke<void>("edit_key", {
+    name,
+    issuedAt: edit.issuedAt,
+    expiresAt: edit.expiresAt,
+    memo: edit.memo,
+  });
+}
+
+/** Returns the projects that were linked to the key. */
+export function removeKey(name: string): Promise<string[]> {
+  return invoke<string[]>("remove_key", { name });
+}
+
+export type CleanResult = [string, { Ok: null } | { Err: string }];
+
+/** Removes the service's two lines from each project's `.env`. */
+export function cleanEnv(projects: string[], service: string): Promise<CleanResult[]> {
+  return invoke<CleanResult[]>("clean_env", { projects, service });
+}
+
+/** The two lines a link would write, token and port hidden. */
+export function linkPreview(project: string, service: string): Promise<[string, string]> {
+  return invoke<[string, string]>("link_preview", { project, service });
+}
+
+export interface LinkDone {
+  created: boolean;
+}
+
+export function linkProject(name: string, project: string): Promise<LinkDone> {
+  return invoke<LinkDone>("link_project", { name, project });
+}
+
+/** The native folder picker, run by Rust. `null` when cancelled. */
+export function pickProjectFolder(): Promise<string | null> {
+  return invoke<string | null>("pick_project_folder");
+}
+
 /** Rust opens the built-in service's own key page; the webview passes no URL. */
 export function openIssuePage(service: string): Promise<void> {
   return invoke<void>("open_issue_page", { service });

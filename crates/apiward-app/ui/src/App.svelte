@@ -9,12 +9,24 @@
   import Keys from "./pages/Keys.svelte";
   import KeyDetail from "./pages/KeyDetail.svelte";
   import CallLog from "./pages/CallLog.svelte";
+  import AddKey from "./pages/AddKey.svelte";
+  import RotateKey from "./pages/RotateKey.svelte";
   import Problem from "./pages/Problem.svelte";
 
   let hash = $state(location.hash);
   const route: Route = $derived(routeOf(hash));
-  /** Remounts the page when the route or the daemon state changes. */
-  const pageKey = $derived(`${hash}|${daemon.generation}`);
+  /**
+   * Remounts the page when the route or the daemon state changes. A key's
+   * edit, link and remove dialogs open over its page, so those routes keep it.
+   */
+  const pageKey = $derived(`${pageId(route, hash)}|${daemon.generation}`);
+
+  function pageId(r: Route, h: string): string {
+    if (r.page === "key" || r.page === "edit" || r.page === "link" || r.page === "remove") {
+      return `key:${r.name}`;
+    }
+    return h;
+  }
 
   function go(next: string) {
     if (location.hash === next) {
@@ -66,20 +78,16 @@
           <Keys />
         {:else if route.page === "key"}
           <KeyDetail name={route.name} />
+        {:else if route.page === "edit" || route.page === "link" || route.page === "remove"}
+          <KeyDetail name={route.name} dialog={route.page} />
         {:else if route.page === "log"}
           <CallLog />
         {:else if route.page === "settings"}
           <Placeholder title="Settings" />
         {:else if route.page === "add"}
-          <Placeholder title="Add a key" />
+          <AddKey />
         {:else if route.page === "rotate"}
-          <Placeholder title="Rotate key" keyName={route.name} />
-        {:else if route.page === "link"}
-          <Placeholder title="Link a project" keyName={route.name} />
-        {:else if route.page === "edit"}
-          <Placeholder title="Edit key" keyName={route.name} />
-        {:else if route.page === "remove"}
-          <Placeholder title="Remove key" keyName={route.name} />
+          <RotateKey name={route.name} />
         {/if}
       {/key}
     </main>
