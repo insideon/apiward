@@ -283,7 +283,17 @@ pub fn clean_env(projects: &[PathBuf], service: &str) -> Vec<(PathBuf, Result<()
                 .as_ref()
                 .ok_or_else(|| UNKNOWN_SERVICE.to_string())
                 .and_then(|svc| {
-                    let env = env_path(&project_dir(project)?);
+                    if !project.is_absolute() {
+                        return Err(NOT_ABSOLUTE.to_string());
+                    }
+                    // A folder deleted since it was linked has no .env to clean,
+                    // as in `unlink_project`.
+                    let dir = match project.canonicalize() {
+                        Ok(dir) => require_dir(dir)?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => return Err(open_error(project, &e)),
+                    };
+                    let env = env_path(&dir);
                     dotenv::remove(&env, &[svc.key_env, svc.base_env])
                         .map_err(|e| format!("cannot edit {}: {e}", env.display()))
                 });
@@ -749,6 +759,13 @@ mod tests {
         assert_eq!(
             clean_env(std::slice::from_ref(&missing), "nope"),
             vec![(missing, Err("unknown service".to_string()))]
+        );
+
+        // A project folder deleted since it was linked has nothing to clean.
+        let deleted = p1.with_file_name("deleted");
+        assert_eq!(
+            clean_env(std::slice::from_ref(&deleted), "openai"),
+            vec![(deleted, Ok(()))]
         );
     }
 
