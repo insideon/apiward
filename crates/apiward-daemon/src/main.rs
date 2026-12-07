@@ -4,6 +4,7 @@
 //! `platform::macos_install`.
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
@@ -12,14 +13,17 @@ use apiward_daemon::cli::{CliResult, prompt_line};
 use apiward_daemon::config::{ConfigError, DaemonConfig};
 use apiward_daemon::platform::macos_install::{
     self, InstallError, LABEL, install_steps, merged_config, parse_dscl_ids, plan_account,
-    uninstall_steps,
+    uninstall_steps, validate_app_bundle,
 };
 use apiward_daemon::platform::macos_runner::SystemRunner;
 use apiward_daemon::platform::{self, service_account, system_paths};
 
 const NOT_ROOT_INSTALL: &str = "apiward-daemon install must be run with sudo";
 const NOT_ROOT_UNINSTALL: &str = "apiward-daemon uninstall must be run with sudo";
-const NOT_RELEASE: &str = "aw install needs a release build (cargo build --release)";
+const NOT_RELEASE: &str = "apiward-daemon install needs a release build (cargo build --release)";
+const APP_INSTALLED: &str =
+    "apiward app installed at /usr/local/libexec/apiward/apiward.app and starts at login.";
+const APP_LOOK: &str = "Look for the key icon in the menu bar.";
 const NO_SUDO_UID: &str = "run apiward-daemon install with sudo from your user account";
 
 #[derive(Parser)]
@@ -36,7 +40,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Install the system daemon (run with sudo; also upgrades)
-    Install,
+    Install {
+        /// Also install this apiward.app bundle and start it at login
+        #[arg(long, value_name = "PATH")]
+        app: Option<PathBuf>,
+    },
     /// Stop and remove the system daemon (run with sudo)
     Uninstall {
         /// Also delete all data (stored keys), the socket folder and the _apiward account
@@ -50,7 +58,7 @@ enum Cmd {
 
 fn main() {
     let result = match Cli::parse().command {
-        Cmd::Install => run_install(),
+        Cmd::Install { app } => run_install(app),
         Cmd::Uninstall { purge } => run_uninstall(purge),
         Cmd::Run => run_daemon(),
     };
@@ -81,19 +89,27 @@ fn run_daemon() -> CliResult {
     rt.block_on(daemon.run()).map_err(|e| e.to_string())
 }
 
-/// The user `sudo` was invoked by: a valid, non-root uid.
+/// The user `sudo` was invoked by: a valid, non-root uid, or `None`.
+fn sudo_uid_from(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&uid| uid != 0)
+}
+
+/// Like `sudo_uid_from`, but a missing or invalid uid is an error.
 fn parse_sudo_uid(value: Option<&str>) -> CliResult<u32> {
-    match value.and_then(|v| v.trim().parse::<u32>().ok()) {
-        Some(uid) if uid != 0 => Ok(uid),
-        _ => Err(NO_SUDO_UID.into()),
-    }
+    sudo_uid_from(value).ok_or_else(|| NO_SUDO_UID.into())
+}
+
+fn env_sudo_uid() -> Option<String> {
+    std::env::var("SUDO_UID").ok()
 }
 
 fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
-fn run_install() -> CliResult {
+fn run_install(app: Option<PathBuf>) -> CliResult {
     // Root would copy a debug build into place; only release builds are installable.
     if cfg!(debug_assertions) {
         return Err(NOT_RELEASE.into());
@@ -101,7 +117,12 @@ fn run_install() -> CliResult {
     if !is_root() {
         return Err(NOT_ROOT_INSTALL.into());
     }
-    let sudo_uid = parse_sudo_uid(std::env::var("SUDO_UID").ok().as_deref())?;
+    // Checked before any step is built; the resolved path is what gets copied.
+    let app = app
+        .map(|a| validate_app_bundle(&a))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let sudo_uid = parse_sudo_uid(env_sudo_uid().as_deref())?;
     let source = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("cannot locate the apiward-daemon binary: {e}"))?;
@@ -133,7 +154,7 @@ fn run_install() -> CliResult {
         macos_install::BINARY_PATH
     );
     macos_install::execute(
-        &install_steps(&account, &source, &config),
+        &install_steps(&account, &source, &config, app.as_deref(), Some(sudo_uid)),
         &mut SystemRunner,
     )
     .map_err(|e| install_error(e, "install"))?;
@@ -141,6 +162,10 @@ fn run_install() -> CliResult {
         "installed. apiward daemon is running as {}.",
         service_account()
     );
+    if app.is_some() {
+        println!("{APP_INSTALLED}");
+        println!("{APP_LOOK}");
+    }
     Ok(())
 }
 
@@ -163,7 +188,8 @@ fn run_uninstall(purge: bool) -> CliResult {
             return Err("aborted; nothing was removed".into());
         }
     }
-    macos_install::execute(&uninstall_steps(purge), &mut SystemRunner)
+    let sudo_uid = sudo_uid_from(env_sudo_uid().as_deref());
+    macos_install::execute(&uninstall_steps(purge, sudo_uid), &mut SystemRunner)
         .map_err(|e| install_error(e, "uninstall"))?;
     if purge {
         println!(
@@ -234,6 +260,18 @@ mod tests {
             Some("4294967296"),
         ] {
             assert_eq!(parse_sudo_uid(bad), Err(NO_SUDO_UID.to_string()), "{bad:?}");
+            assert_eq!(sudo_uid_from(bad), None, "{bad:?}");
         }
+        assert_eq!(sudo_uid_from(Some("501")), Some(501));
+    }
+
+    #[test]
+    fn completion_lines() {
+        assert_eq!(
+            APP_INSTALLED,
+            "apiward app installed at /usr/local/libexec/apiward/apiward.app and starts at login."
+        );
+        assert_eq!(APP_LOOK, "Look for the key icon in the menu bar.");
+        assert!(APP_INSTALLED.contains(macos_install::APP_PATH));
     }
 }

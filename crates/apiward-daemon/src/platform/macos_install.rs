@@ -22,6 +22,18 @@ pub const LIBEXEC_DIR: &str = "/usr/local/libexec";
 pub const BINARY_DIR: &str = "/usr/local/libexec/apiward";
 /// Installed daemon binary.
 pub const BINARY_PATH: &str = "/usr/local/libexec/apiward/apiward-daemon";
+/// Installed menu bar app bundle.
+pub const APP_PATH: &str = "/usr/local/libexec/apiward/apiward.app";
+/// Staging copy of the app bundle; renamed to `APP_PATH` once it is root-owned.
+pub const APP_TMP_PATH: &str = "/usr/local/libexec/apiward/apiward.app.tmp";
+/// Executable inside an app bundle.
+pub const APP_EXECUTABLE: &str = "Contents/MacOS/apiward";
+/// launchd label of the app's per-user LaunchAgent.
+pub const AGENT_LABEL: &str = apiward_core::platform::macos::APP_AGENT_LABEL;
+/// LaunchAgent plist of the app.
+pub const AGENT_PLIST: &str = apiward_core::platform::macos::APP_AGENT_PLIST;
+/// Folder holding `AGENT_PLIST`; must be root-only.
+pub const LAUNCH_AGENTS_DIR: &str = "/Library/LaunchAgents";
 /// Binary of older installs (one `aw` for everything); removed on install and uninstall.
 pub const OLD_BINARY_PATH: &str = "/usr/local/libexec/apiward/aw";
 /// Symlink older installs put on PATH; removed only if it still points to `OLD_BINARY_PATH`.
@@ -34,6 +46,10 @@ pub const LOG_PATH: &str = "/Library/Logs/apiward.log";
 pub const DSCL: &str = "/usr/bin/dscl";
 pub const LAUNCHCTL: &str = "/bin/launchctl";
 pub const INSTALL: &str = "/usr/bin/install";
+pub const DITTO: &str = "/usr/bin/ditto";
+pub const CHOWN: &str = "/usr/sbin/chown";
+pub const CHMOD: &str = "/bin/chmod";
+pub const MV: &str = "/bin/mv";
 /// How long install waits for the daemon socket.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval between socket checks while waiting.
@@ -57,12 +73,6 @@ pub enum InstallError {
     #[error("{what}: {source}")]
     Io { what: String, source: io::Error },
     #[error(
-        "{} already exists and is not a symlink to {}; apiward never replaces another tool. Move it away, then run sudo apiward-daemon install again",
-        path.display(),
-        target.display()
-    )]
-    Occupied { path: PathBuf, target: PathBuf },
-    #[error(
         "the daemon did not open {} within {} seconds; see {LOG_PATH}",
         path.display(),
         timeout.as_secs()
@@ -73,6 +83,8 @@ pub enum InstallError {
         timeout.as_secs()
     )]
     UnloadTimeout { check: Cmd, timeout: Duration },
+    #[error("not an apiward app bundle: {}", .0.display())]
+    NotAppBundle(PathBuf),
 }
 
 /// An external command.
@@ -131,13 +143,6 @@ pub enum Step {
         owner: u32,
         group: u32,
     },
-    /// Fail with `Occupied` unless `path` is missing or already a symlink to
-    /// exactly `target`. Checked first so a conflict stops the install early.
-    CheckLinkFree { path: PathBuf, target: PathBuf },
-    /// Create the symlink `path` -> `target` if missing (never following or
-    /// replacing an existing entry); an exact existing symlink is kept;
-    /// anything else fails with `Occupied`.
-    Symlink { path: PathBuf, target: PathBuf },
     /// Remove `path` only if it is a symlink to exactly `target`.
     RemoveSymlink { path: PathBuf, target: PathBuf },
     /// Create a regular file if missing (never following a symlink) and set
@@ -195,6 +200,56 @@ pub fn launchd_plist(binary: &Path) -> String {
 "#,
         binary = xml_escape(&binary.to_string_lossy()),
     )
+}
+
+/// LaunchAgent plist that starts the installed app in each user's GUI session.
+/// It has no `UserName`: launchd runs it as the logged-in user.
+pub fn agent_plist() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{APP_PATH}/{APP_EXECUTABLE}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Checks the `--app` argument before any step is built: after resolving
+/// symlinks and `..`, it must be a folder named `*.app` holding a regular file
+/// (not a symlink) at `Contents/MacOS/apiward`. Returns the resolved path.
+pub fn validate_app_bundle(path: &Path) -> Result<PathBuf, InstallError> {
+    let bad = || InstallError::NotAppBundle(path.to_path_buf());
+    let real = path.canonicalize().map_err(|_| bad())?;
+    let named_app = real
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() > ".app".len() && n.ends_with(".app"));
+    if !named_app || !real.is_dir() {
+        return Err(bad());
+    }
+    match std::fs::symlink_metadata(real.join(APP_EXECUTABLE)) {
+        Ok(m) if m.file_type().is_file() => Ok(real),
+        _ => Err(bad()),
+    }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -309,18 +364,61 @@ fn dscl_create(record: &str, attr: Option<(&str, &str)>) -> Step {
 /// `launchctl bootout` returns before launchd has finished removing the
 /// service, and a `bootstrap` in that window fails with "5: Input/output
 /// error". So wait until `launchctl print` no longer finds it.
-fn bootout_if_loaded() -> [Step; 2] {
-    let target = format!("system/{LABEL}");
+fn bootout_if_loaded(target: &str) -> [Step; 2] {
     [
         Step::RunIf {
-            check: Cmd::new(LAUNCHCTL, &["print", &target]),
-            then: Cmd::new(LAUNCHCTL, &["bootout", &target]),
+            check: Cmd::new(LAUNCHCTL, &["print", target]),
+            then: Cmd::new(LAUNCHCTL, &["bootout", target]),
         },
         Step::WaitUntilFails {
-            check: Cmd::new(LAUNCHCTL, &["print", &target]),
+            check: Cmd::new(LAUNCHCTL, &["print", target]),
             timeout: UNLOAD_TIMEOUT,
         },
     ]
+}
+
+fn daemon_target() -> String {
+    format!("system/{LABEL}")
+}
+
+/// launchd target of the app agent in `uid`'s GUI session.
+fn agent_target(uid: u32) -> String {
+    format!("gui/{uid}/{AGENT_LABEL}")
+}
+
+/// Copies the (already validated) bundle to `APP_PATH` and writes the
+/// LaunchAgent. The copy is made root-owned and not group/other-writable
+/// before it is moved into place, so the installed app is never writable by
+/// the user. With `sudo_uid`, the app is (re)started in that user's GUI
+/// session; if they have none, it starts at their next login.
+fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
+    let src = app_source.to_string_lossy();
+    let mut steps = vec![
+        Step::CheckRootOnly(BINARY_DIR.into()),
+        Step::Remove(APP_TMP_PATH.into()),
+        Step::Run(Cmd::new(DITTO, &[&src, APP_TMP_PATH])),
+        Step::Run(Cmd::new(CHOWN, &["-R", "root:wheel", APP_TMP_PATH])),
+        Step::Run(Cmd::new(CHMOD, &["-R", "go-w", APP_TMP_PATH])),
+        Step::Remove(APP_PATH.into()),
+        Step::Run(Cmd::new(MV, &[APP_TMP_PATH, APP_PATH])),
+        Step::CheckRootOnly(LAUNCH_AGENTS_DIR.into()),
+        Step::WriteFile {
+            path: AGENT_PLIST.into(),
+            contents: agent_plist(),
+            mode: 0o644,
+            owner: ROOT,
+            group: WHEEL,
+        },
+    ];
+    if let Some(uid) = sudo_uid {
+        let session = format!("gui/{uid}");
+        steps.extend(bootout_if_loaded(&agent_target(uid)));
+        steps.push(Step::RunIf {
+            check: Cmd::new(LAUNCHCTL, &["print", &session]),
+            then: Cmd::new(LAUNCHCTL, &["bootstrap", &session, AGENT_PLIST]),
+        });
+    }
+    steps
 }
 
 /// Removes what older installs left: the `aw` link on PATH (only if it is
@@ -336,7 +434,16 @@ fn remove_old_aw() -> [Step; 2] {
 }
 
 /// Steps for `apiward-daemon install` (also used to upgrade: data is kept).
-pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonConfig) -> Vec<Step> {
+/// `app_source` must come from `validate_app_bundle`; without it the app steps
+/// are skipped and an installed app is left as it is. `sudo_uid` is the user
+/// whose GUI session gets the app started now.
+pub fn install_steps(
+    account: &Account,
+    binary_source: &Path,
+    config: &DaemonConfig,
+    app_source: Option<&Path>,
+    sudo_uid: Option<u32>,
+) -> Vec<Step> {
     let paths = system_paths();
     let group_rec = format!("/Groups/{}", service_account());
     let user_rec = format!("/Users/{}", service_account());
@@ -427,7 +534,7 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         owner: ROOT,
         group: WHEEL,
     });
-    steps.extend(bootout_if_loaded());
+    steps.extend(bootout_if_loaded(&daemon_target()));
     // Only once the old daemon is gone, so a failed install leaves it runnable.
     steps.extend(remove_old_aw());
     steps.push(Step::Run(Cmd::new(
@@ -438,13 +545,24 @@ pub fn install_steps(account: &Account, binary_source: &Path, config: &DaemonCon
         path: paths.socket(),
         timeout: SOCKET_TIMEOUT,
     });
+    if let Some(app) = app_source {
+        steps.extend(app_steps(app, sudo_uid));
+    }
     steps
 }
 
 /// Steps for `apiward-daemon uninstall`; `purge` also deletes data, socket folder, log and account.
-pub fn uninstall_steps(purge: bool) -> Vec<Step> {
+/// The app goes first: stopped in `sudo_uid`'s GUI session (if given), then
+/// its LaunchAgent and bundle are removed.
+pub fn uninstall_steps(purge: bool, sudo_uid: Option<u32>) -> Vec<Step> {
     let paths = system_paths();
-    let mut steps = Vec::from(bootout_if_loaded());
+    let mut steps = Vec::new();
+    if let Some(uid) = sudo_uid {
+        steps.extend(bootout_if_loaded(&agent_target(uid)));
+    }
+    steps.push(Step::Remove(AGENT_PLIST.into()));
+    steps.push(Step::Remove(APP_PATH.into()));
+    steps.extend(bootout_if_loaded(&daemon_target()));
     steps.push(Step::Remove(PLIST_PATH.into()));
     steps.extend(remove_old_aw());
     steps.extend([
@@ -494,30 +612,10 @@ pub trait Runner {
     /// `Ok(Some(target))` for a symlink, `Ok(None)` for any other entry,
     /// `NotFound` if nothing is there. Never follows the link.
     fn read_link(&self, path: &Path) -> io::Result<Option<PathBuf>>;
-    /// Creates the symlink `path` -> `target`; fails if `path` already exists.
-    fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()>;
     /// (uid, st_mode) of `path`, not following symlinks.
     fn stat(&self, path: &Path) -> io::Result<(u32, u32)>;
     fn socket_ready(&mut self, path: &Path) -> bool;
     fn sleep(&mut self, d: Duration);
-}
-
-/// Whether `path` is already the symlink to `target` (`Ok(true)`), missing
-/// (`Ok(false)`), or something else (`Occupied`).
-fn link_present(runner: &impl Runner, path: &Path, target: &Path) -> Result<bool, InstallError> {
-    match runner.read_link(path) {
-        // Byte-exact: `Path` equality would ignore a trailing slash or `.` parts.
-        Ok(Some(t)) if t.as_os_str() == target.as_os_str() => Ok(true),
-        Ok(_) => Err(InstallError::Occupied {
-            path: path.into(),
-            target: target.into(),
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(InstallError::Io {
-            what: format!("cannot inspect {}", path.display()),
-            source,
-        }),
-    }
 }
 
 /// Runs the steps in order and stops at the first failure.
@@ -553,19 +651,12 @@ pub fn execute(steps: &[Step], runner: &mut impl Runner) -> Result<(), InstallEr
             } => runner
                 .write_file(path, contents.as_bytes(), *mode, *owner, *group)
                 .map_err(io_err(format!("cannot write {}", path.display())))?,
-            Step::CheckLinkFree { path, target } => {
-                link_present(runner, path, target)?;
-            }
-            Step::Symlink { path, target } => {
-                if !link_present(runner, path, target)? {
-                    runner
-                        .symlink(target, path)
-                        .map_err(io_err(format!("cannot create {}", path.display())))?;
-                }
-            }
             Step::RemoveSymlink { path, target } => {
-                // Another tool's `aw` (or nothing) is left alone.
-                if matches!(link_present(runner, path, target), Ok(true)) {
+                // Another tool's `aw` (or nothing) is left alone. Byte-exact:
+                // `Path` equality would ignore a trailing slash or `.` parts.
+                let ours = matches!(runner.read_link(path),
+                    Ok(Some(t)) if t.as_os_str() == target.as_os_str());
+                if ours {
                     runner
                         .remove(path)
                         .map_err(io_err(format!("cannot remove {}", path.display())))?;
@@ -649,9 +740,6 @@ mod tests {
             "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
         ));
         assert!(!x.contains("<string>daemon</string>"));
-        assert!(x.contains(
-            "<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
-        ));
         assert!(x.contains("<key>UserName</key>\n\t<string>_apiward</string>"));
         assert!(x.contains("<key>GroupName</key>\n\t<string>_apiward</string>"));
         assert!(x.contains("<key>RunAtLoad</key>\n\t<true/>"));
@@ -933,14 +1021,21 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            Some(Path::new(SRC_APP)),
+            Some(501),
+        );
         let pos = |want: &Step| steps.iter().position(|s| s == want);
         let checked = |path: &Path| pos(&Step::CheckRootOnly(path.to_path_buf()));
         for (i, s) in steps.iter().enumerate() {
             // Everything root creates outside the _apiward-owned folders.
             let path = match s {
                 Step::EnsureDir { path, .. } if path.starts_with("/usr/local") => path,
-                Step::Symlink { path, .. } | Step::EnsureFile { path, .. } => path,
+                Step::EnsureFile { path, .. } => path,
+                Step::WriteFile { path, .. } if path.starts_with(LAUNCH_AGENTS_DIR) => path,
                 _ => continue,
             };
             let parent = path.parent().unwrap();
@@ -957,6 +1052,11 @@ mod tests {
             .position(|s| matches!(s, Step::Run(c) if c.program == INSTALL))
             .unwrap();
         assert!(checked(Path::new(BINARY_PATH)).unwrap() < copy);
+        let ditto = steps
+            .iter()
+            .position(|s| matches!(s, Step::Run(c) if c.program == DITTO))
+            .unwrap();
+        assert!(checked(Path::new(BINARY_DIR)).unwrap() < ditto);
     }
 
     #[test]
@@ -971,7 +1071,13 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            None,
+            None,
+        );
         let mut expected = vec![
             dscl(&["-create", "/Groups/_apiward"]),
             dscl(&["-create", "/Groups/_apiward", "PrimaryGroupID", "300"]),
@@ -1005,7 +1111,13 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            None,
+            None,
+        );
         let plist = steps
             .iter()
             .find_map(|s| match s {
@@ -1018,12 +1130,6 @@ mod tests {
         assert!(plist.contains(
             "<array>\n\t\t<string>/usr/local/libexec/apiward/apiward-daemon</string>\n\t\t<string>run</string>\n\t</array>"
         ));
-        // `aw` on PATH is no longer created or checked.
-        assert!(
-            !steps
-                .iter()
-                .any(|s| matches!(s, Step::CheckLinkFree { .. } | Step::Symlink { .. }))
-        );
         // The old `aw` link and binary go before the new daemon starts.
         let pos = |want: &Step| steps.iter().position(|s| s == want);
         let bootstrap = pos(&run(LAUNCHCTL, &["bootstrap", "system", PLIST_PATH])).unwrap();
@@ -1050,12 +1156,18 @@ mod tests {
             allowed_uids: vec![502, 501],
             port: 8080,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            None,
+            None,
+        );
         let expected = tail_steps(310, 311, "allowed_uids = [502, 501]\nport = 8080\n");
         assert_eq!(steps, expected);
 
         // Running the installed binary itself: nothing to copy.
-        let steps = install_steps(&account, Path::new(BINARY_PATH), &config);
+        let steps = install_steps(&account, Path::new(BINARY_PATH), &config, None, None);
         assert!(
             !steps
                 .iter()
@@ -1076,7 +1188,13 @@ mod tests {
             allowed_uids: vec![501],
             port: 7777,
         };
-        let steps = install_steps(&account, Path::new("/tmp/build/apiward-daemon"), &config);
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            None,
+            None,
+        );
         assert!(!steps.contains(&dscl(&["-create", "/Groups/_apiward"])));
         assert_eq!(steps[0], dscl(&["-create", "/Users/_apiward"]));
         assert!(steps.contains(&dscl(&[
@@ -1087,10 +1205,8 @@ mod tests {
         ])));
     }
 
-    #[test]
-    fn uninstall_without_purge_keeps_data() {
-        let paths = system_paths();
-        let common = vec![
+    fn daemon_uninstall_steps() -> Vec<Step> {
+        vec![
             Step::RunIf {
                 check: Cmd::new(LAUNCHCTL, &["print", "system/dev.apiward.daemon"]),
                 then: Cmd::new(LAUNCHCTL, &["bootout", "system/dev.apiward.daemon"]),
@@ -1107,8 +1223,15 @@ mod tests {
             Step::Remove(p("/usr/local/libexec/apiward/aw")),
             Step::Remove(p(BINARY_DIR)),
             Step::Remove(p("/Library/Application Support/apiward-run/aw.sock")),
-        ];
-        assert_eq!(uninstall_steps(false), common);
+        ]
+    }
+
+    #[test]
+    fn uninstall_without_purge_keeps_data() {
+        let paths = system_paths();
+        let mut common = vec![Step::Remove(p(AGENT_PLIST)), Step::Remove(p(APP_PATH))];
+        common.extend(daemon_uninstall_steps());
+        assert_eq!(uninstall_steps(false, None), common);
 
         let mut purge = common.clone();
         purge.extend([
@@ -1124,7 +1247,281 @@ mod tests {
                 then: Cmd::new(DSCL, &[".", "-delete", "/Groups/_apiward"]),
             },
         ]);
-        assert_eq!(uninstall_steps(true), purge);
+        assert_eq!(uninstall_steps(true, None), purge);
+    }
+
+    fn daemon_account() -> (Account, DaemonConfig) {
+        (
+            Account {
+                uid: 310,
+                gid: 311,
+                create_user: false,
+                create_group: false,
+            },
+            DaemonConfig {
+                allowed_uids: vec![501],
+                port: 7777,
+            },
+        )
+    }
+
+    const SRC_APP: &str = "/Users/me/build/apiward.app";
+
+    fn app_steps() -> Vec<Step> {
+        vec![
+            Step::CheckRootOnly(p("/usr/local/libexec/apiward")),
+            Step::Remove(p("/usr/local/libexec/apiward/apiward.app.tmp")),
+            run(
+                "/usr/bin/ditto",
+                &[SRC_APP, "/usr/local/libexec/apiward/apiward.app.tmp"],
+            ),
+            run(
+                "/usr/sbin/chown",
+                &[
+                    "-R",
+                    "root:wheel",
+                    "/usr/local/libexec/apiward/apiward.app.tmp",
+                ],
+            ),
+            run(
+                "/bin/chmod",
+                &["-R", "go-w", "/usr/local/libexec/apiward/apiward.app.tmp"],
+            ),
+            Step::Remove(p("/usr/local/libexec/apiward/apiward.app")),
+            run(
+                "/bin/mv",
+                &[
+                    "/usr/local/libexec/apiward/apiward.app.tmp",
+                    "/usr/local/libexec/apiward/apiward.app",
+                ],
+            ),
+            Step::CheckRootOnly(p("/Library/LaunchAgents")),
+            Step::WriteFile {
+                path: p("/Library/LaunchAgents/dev.apiward.app.plist"),
+                contents: agent_plist(),
+                mode: 0o644,
+                owner: 0,
+                group: 0,
+            },
+        ]
+    }
+
+    fn agent_bootout(uid: u32) -> Vec<Step> {
+        let target = format!("gui/{uid}/dev.apiward.app");
+        vec![
+            Step::RunIf {
+                check: Cmd::new(LAUNCHCTL, &["print", &target]),
+                then: Cmd::new(LAUNCHCTL, &["bootout", &target]),
+            },
+            Step::WaitUntilFails {
+                check: Cmd::new(LAUNCHCTL, &["print", &target]),
+                timeout: Duration::from_secs(10),
+            },
+        ]
+    }
+
+    #[test]
+    fn install_with_app_steps() {
+        let (account, config) = daemon_account();
+        let daemon = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            None,
+            None,
+        );
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            Some(Path::new(SRC_APP)),
+            None,
+        );
+        // Daemon steps first, unchanged; then the app steps in order.
+        let mut expected = daemon.clone();
+        expected.extend(app_steps());
+        assert_eq!(steps, expected);
+        assert_eq!(
+            daemon,
+            tail_steps(310, 311, "allowed_uids = [501]\nport = 7777\n")
+        );
+    }
+
+    #[test]
+    fn install_without_app_has_no_app_steps() {
+        let (account, config) = daemon_account();
+        for uid in [None, Some(501)] {
+            let steps = install_steps(
+                &account,
+                Path::new("/tmp/build/apiward-daemon"),
+                &config,
+                None,
+                uid,
+            );
+            assert_eq!(
+                steps,
+                tail_steps(310, 311, "allowed_uids = [501]\nport = 7777\n")
+            );
+            let text = format!("{steps:?}");
+            assert!(!text.contains("apiward.app"), "{text}");
+            assert!(!text.contains("LaunchAgents"), "{text}");
+            assert!(!text.contains("gui/"), "{text}");
+        }
+    }
+
+    #[test]
+    fn install_starts_agent_for_sudo_uid() {
+        let (account, config) = daemon_account();
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            Some(Path::new(SRC_APP)),
+            Some(501),
+        );
+        let mut expected = tail_steps(310, 311, "allowed_uids = [501]\nport = 7777\n");
+        expected.extend(app_steps());
+        expected.extend(agent_bootout(501));
+        expected.push(Step::RunIf {
+            check: Cmd::new(LAUNCHCTL, &["print", "gui/501"]),
+            then: Cmd::new(
+                LAUNCHCTL,
+                &[
+                    "bootstrap",
+                    "gui/501",
+                    "/Library/LaunchAgents/dev.apiward.app.plist",
+                ],
+            ),
+        });
+        assert_eq!(steps, expected);
+    }
+
+    #[test]
+    fn install_agent_not_logged_in_is_not_an_error() {
+        // No GUI session for the user: bootstrap is skipped; the agent starts at next login.
+        let (account, config) = daemon_account();
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            Some(Path::new(SRC_APP)),
+            Some(501),
+        );
+        let start = steps.len() - 3;
+        let mut r = FakeRunner {
+            fail: vec![
+                "/bin/launchctl print gui/501/dev.apiward.app".into(),
+                "/bin/launchctl print gui/501".into(),
+            ],
+            ..Default::default()
+        };
+        execute(&steps[start..], &mut r).unwrap();
+        assert_eq!(
+            r.log,
+            vec![
+                "run(quiet) /bin/launchctl print gui/501/dev.apiward.app",
+                "run(quiet) /bin/launchctl print gui/501/dev.apiward.app",
+                "run(quiet) /bin/launchctl print gui/501",
+            ]
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_app_and_agent() {
+        let daemon = uninstall_steps(false, None);
+        // Without SUDO_UID: only the files go, before the daemon steps.
+        let mut expected = vec![
+            Step::Remove(p("/Library/LaunchAgents/dev.apiward.app.plist")),
+            Step::Remove(p("/usr/local/libexec/apiward/apiward.app")),
+        ];
+        expected.extend(daemon_uninstall_steps());
+        assert_eq!(daemon, expected);
+
+        // With SUDO_UID: the user's agent is stopped first.
+        for purge in [false, true] {
+            let steps = uninstall_steps(purge, Some(501));
+            let mut expected = agent_bootout(501);
+            expected.extend([
+                Step::Remove(p("/Library/LaunchAgents/dev.apiward.app.plist")),
+                Step::Remove(p("/usr/local/libexec/apiward/apiward.app")),
+            ]);
+            expected.extend(uninstall_steps(purge, None).into_iter().skip(2));
+            assert_eq!(steps, expected);
+        }
+    }
+
+    #[test]
+    fn agent_plist_contents() {
+        let x = agent_plist();
+        assert!(x.starts_with("<?xml"));
+        assert!(x.contains("<key>Label</key>\n\t<string>dev.apiward.app</string>"));
+        assert!(x.contains(
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/libexec/apiward/apiward.app/Contents/MacOS/apiward</string>\n\t</array>"
+        ));
+        assert!(x.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        assert!(x.contains(
+            "<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>"
+        ));
+        assert!(x.contains("<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>"));
+        assert!(x.contains("<key>ProcessType</key>\n\t<string>Interactive</string>"));
+        // Runs as the logged-in user, not as root or _apiward.
+        assert!(!x.contains("UserName"));
+        assert_eq!(AGENT_LABEL, "dev.apiward.app");
+        assert_eq!(AGENT_PLIST, "/Library/LaunchAgents/dev.apiward.app.plist");
+        assert_eq!(APP_PATH, "/usr/local/libexec/apiward/apiward.app");
+    }
+
+    #[test]
+    fn rejects_non_bundle() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let err_text = |path: &Path| validate_app_bundle(path).unwrap_err().to_string();
+
+        // A plain folder.
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir_all(plain.join("Contents/MacOS")).unwrap();
+        std::fs::write(plain.join("Contents/MacOS/apiward"), "x").unwrap();
+        assert_eq!(
+            err_text(&plain),
+            format!("not an apiward app bundle: {}", plain.display())
+        );
+        // Missing path.
+        let missing = root.join("missing.app");
+        assert_eq!(
+            err_text(&missing),
+            format!("not an apiward app bundle: {}", missing.display())
+        );
+        // `.app` without the executable.
+        let empty = root.join("empty.app");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(validate_app_bundle(&empty).is_err());
+        // Executable is a folder.
+        let dir_exe = root.join("dir.app");
+        std::fs::create_dir_all(dir_exe.join("Contents/MacOS/apiward")).unwrap();
+        assert!(validate_app_bundle(&dir_exe).is_err());
+        // Executable is a symlink.
+        let link_exe = root.join("link.app");
+        std::fs::create_dir_all(link_exe.join("Contents/MacOS")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", link_exe.join("Contents/MacOS/apiward")).unwrap();
+        assert!(validate_app_bundle(&link_exe).is_err());
+        // A `.app` file, not a folder.
+        let file_app = root.join("file.app");
+        std::fs::write(&file_app, "x").unwrap();
+        assert!(validate_app_bundle(&file_app).is_err());
+
+        // A real bundle, reached through a relative-looking path: canonicalized.
+        let good = root.join("apiward.app");
+        std::fs::create_dir_all(good.join("Contents/MacOS")).unwrap();
+        std::fs::write(good.join("Contents/MacOS/apiward"), "bin").unwrap();
+        assert_eq!(
+            validate_app_bundle(&root.join("plain/../apiward.app")).unwrap(),
+            good
+        );
+        // A symlink to a bundle resolves to the bundle itself.
+        let alias = root.join("alias.app");
+        std::os::unix::fs::symlink(&good, &alias).unwrap();
+        assert_eq!(validate_app_bundle(&alias).unwrap(), good);
     }
 
     /// Records every call; commands succeed unless their program is in `fail`.
@@ -1195,15 +1592,6 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
-        }
-        fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()> {
-            if self.links.contains_key(path) {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            self.log
-                .push(format!("ln {} -> {}", path.display(), target.display()));
-            self.links.insert(path.into(), Some(target.into()));
-            Ok(())
         }
         fn stat(&self, path: &Path) -> io::Result<(u32, u32)> {
             fake_stat(&self.stat)(path)
@@ -1375,60 +1763,6 @@ mod tests {
 
     const LINK: &str = "/usr/local/bin/aw";
     const LINK_TARGET: &str = "/usr/local/libexec/apiward/aw";
-
-    fn link_steps() -> Vec<Step> {
-        vec![
-            Step::CheckLinkFree {
-                path: p(LINK),
-                target: p(LINK_TARGET),
-            },
-            Step::Symlink {
-                path: p(LINK),
-                target: p(LINK_TARGET),
-            },
-        ]
-    }
-
-    #[test]
-    fn symlink_is_created_when_missing_and_kept_when_exact() {
-        let mut r = FakeRunner::default();
-        execute(&link_steps(), &mut r).unwrap();
-        assert_eq!(
-            r.log,
-            vec!["ln /usr/local/bin/aw -> /usr/local/libexec/apiward/aw"]
-        );
-        // Upgrade: the exact link already exists; nothing is changed.
-        r.log.clear();
-        execute(&link_steps(), &mut r).unwrap();
-        assert!(r.log.is_empty(), "{:?}", r.log);
-    }
-
-    #[test]
-    fn symlink_never_replaces_another_entry() {
-        for existing in [
-            None,                                       // a regular file (another tool's aw)
-            Some(p("/opt/homebrew/bin/aw")),            // a symlink elsewhere
-            Some(p("/usr/local/libexec/apiward/aw/")),  // not byte-exact
-            Some(p("/usr/local/libexec/./apiward/aw")), // not byte-exact
-        ] {
-            let mut r = FakeRunner::default();
-            r.links.insert(p(LINK), existing.clone());
-            // Checked first: the install stops before any later step runs.
-            let mut steps = link_steps();
-            steps.push(Step::Remove(p("/x")));
-            let err = execute(&steps, &mut r).unwrap_err();
-            assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
-            assert_eq!(
-                err.to_string(),
-                "/usr/local/bin/aw already exists and is not a symlink to /usr/local/libexec/apiward/aw; apiward never replaces another tool. Move it away, then run sudo apiward-daemon install again"
-            );
-            assert!(r.log.is_empty(), "{existing:?}: {:?}", r.log);
-            // The Symlink step refuses on its own too (no CheckLinkFree before it).
-            let err = execute(&link_steps()[1..], &mut r).unwrap_err();
-            assert!(matches!(err, InstallError::Occupied { .. }), "{err}");
-            assert_eq!(r.links[&p(LINK)], existing);
-        }
-    }
 
     #[test]
     fn uninstall_removes_only_the_exact_symlink() {

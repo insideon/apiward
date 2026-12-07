@@ -5,10 +5,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use apiward_core::platform::macos::current_uid;
+use apiward_core::platform::macos::{APP_AGENT_LABEL, APP_AGENT_PLIST, current_uid};
 
-pub const LABEL: &str = "dev.apiward.app";
-pub const PLIST: &str = "/Library/LaunchAgents/dev.apiward.app.plist";
+pub const LABEL: &str = APP_AGENT_LABEL;
+pub const PLIST: &str = APP_AGENT_PLIST;
 pub const NOT_INSTALLED: &str = "Available after installing apiward";
 
 /// The system calls, kept behind a trait so tests never run launchctl.

@@ -140,11 +140,6 @@ impl Runner for SystemRunner {
         }
     }
 
-    fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()> {
-        // symlink(2) never follows or replaces `path`: it fails with EEXIST.
-        std::os::unix::fs::symlink(target, path)
-    }
-
     fn stat(&self, path: &Path) -> io::Result<(u32, u32)> {
         let m = fs::symlink_metadata(path)?;
         Ok((m.uid(), m.mode()))
@@ -296,25 +291,20 @@ mod tests {
     }
 
     #[test]
-    fn symlink_never_replaces_and_read_link_does_not_follow() {
+    fn read_link_does_not_follow() {
         let d = tempfile::tempdir().unwrap();
-        let mut r = SystemRunner;
+        let r = SystemRunner;
         let link = d.path().join("aw");
         let target = Path::new("/usr/local/libexec/apiward/aw");
         assert_eq!(
             r.read_link(&link).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        r.symlink(target, &link).unwrap();
+        std::os::unix::fs::symlink(target, &link).unwrap();
         assert_eq!(r.read_link(&link).unwrap(), Some(target.to_path_buf()));
-        // Existing name: fails, link unchanged.
-        assert!(r.symlink(Path::new("/elsewhere"), &link).is_err());
-        assert_eq!(r.read_link(&link).unwrap(), Some(target.to_path_buf()));
-        // A regular file is reported as "not a symlink" and is not replaced.
+        // A regular file is reported as "not a symlink".
         let file = d.path().join("other");
         fs::write(&file, "tool").unwrap();
         assert_eq!(r.read_link(&file).unwrap(), None);
-        assert!(r.symlink(target, &file).is_err());
-        assert_eq!(fs::read_to_string(&file).unwrap(), "tool");
     }
 }

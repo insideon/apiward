@@ -7,6 +7,12 @@ use crate::paths::DaemonPaths;
 /// launchd plist of the system daemon; its presence means apiward is installed.
 pub const DAEMON_PLIST: &str = "/Library/LaunchDaemons/dev.apiward.daemon.plist";
 
+/// launchd label of the menu bar app's per-user LaunchAgent.
+pub const APP_AGENT_LABEL: &str = "dev.apiward.app";
+
+/// LaunchAgent plist the installer writes for the menu bar app.
+pub const APP_AGENT_PLIST: &str = "/Library/LaunchAgents/dev.apiward.app.plist";
+
 /// Fixed system locations of the daemon's data and runtime directories.
 pub fn system_paths() -> DaemonPaths {
     DaemonPaths {

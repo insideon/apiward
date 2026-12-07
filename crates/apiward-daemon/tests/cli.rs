@@ -105,6 +105,13 @@ fn daemon_run_is_hidden_from_help() {
     assert!(text.contains("--purge"), "{text}");
 }
 
+#[test]
+fn install_help_lists_app() {
+    let out = daemon_bin().args(["install", "--help"]).assert().success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("--app <PATH>"), "{text}");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn install_refuses_debug_build() {
@@ -113,6 +120,6 @@ fn install_refuses_debug_build() {
         .assert()
         .code(1)
         .stderr(predicates::str::contains(
-            "aw install needs a release build (cargo build --release)",
+            "apiward-daemon install needs a release build (cargo build --release)",
         ));
 }
