@@ -26,7 +26,7 @@ cargo build --release -p apiward-daemon
 sudo ./target/release/apiward-daemon install --app target/release/bundle/macos/apiward.app
 ```
 
-Build the app with the Tauri CLI (`tauri build`). A plain `cargo build --release` of the app is refused. The Tauri build only builds; it installs nothing. It leaves the app at `target/release/bundle/macos/apiward.app`.
+Build the app with the Tauri CLI (`tauri build`). A plain `cargo build --release` of the app is not an app bundle; use `tauri build`. The Tauri build only builds; it installs nothing. It leaves the app at `target/release/bundle/macos/apiward.app`.
 
 `sudo apiward-daemon install` needs administrator rights and does this:
 
@@ -103,7 +103,7 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 
 ## Known limits
 
-- Any process that has a placeholder token, AI agents included, **can make API calls** through the proxy. It can't steal the key, but it can spend your quota. Use the call log (the call log in the app) and the per-token rate limits (fixed at 120 per minute and 5,000 per day for now) to keep an eye on it.
+- Any process that has a placeholder token, AI agents included, **can make API calls** through the proxy. It can't steal the key, but it can spend your quota. Use the call log in the app and the per-token rate limits (fixed at 120 per minute and 5,000 per day for now) to keep an eye on it.
 - apiward only handles keys for external APIs. Secrets your app uses itself, such as `APP_KEY` or database passwords, are out of scope.
 - It can't protect against a leak on the service's side, or against a compromised Mac (for example, an attacker with admin rights).
 - SDKs that can't change their base URL, and non-HTTP protocols, aren't supported.
@@ -112,7 +112,7 @@ Each key is only ever sent to its own service's HTTPS host. Nothing in a request
 - Anything that can read your clipboard, or watch your screen or keystrokes, can capture a key while you enter it. An AI agent running as you may be able to do this. Enter keys only in the window you opened yourself.
 - If your account has passwordless `sudo`, an AI agent running as you can become an administrator too, and apiward can't stop that.
 - An administrator (root) can always read the vault.
-- This is an unsigned development build. macOS doesn't vouch for who built it.
+- This build is unsigned. Install gives the app an ad-hoc signature with the hardened runtime, which keeps other processes from injecting code into it or attaching a debugger, but no Apple Developer ID: macOS doesn't vouch for who built it, and Gatekeeper and notarization checks don't apply. Signing and notarization come in Plan 4b.
 - The app lives in `/usr/local/libexec/apiward`, so Spotlight and Launchpad may not show it. To open it again, log out and back in, or run `open /usr/local/libexec/apiward/apiward.app`.
 - A fake window or notification can imitate apiward. apiward never asks for a key in a notification or pop-up. Enter keys only in a window you opened from the menu bar icon.
 - An agent running as your user can send management requests to the daemon, just as the app does. Until human confirmation is added (Plan 5), it can delete keys or register new ones. It can also replace a key's value with one it controls, so your linked projects' traffic goes to another account, and clear the reminder to revoke the old key. It still can't read key values.

@@ -49,6 +49,7 @@ pub const DSCL: &str = "/usr/bin/dscl";
 pub const LAUNCHCTL: &str = "/bin/launchctl";
 pub const INSTALL: &str = "/usr/bin/install";
 pub const DITTO: &str = "/usr/bin/ditto";
+pub const CODESIGN: &str = "/usr/bin/codesign";
 pub const CHOWN: &str = "/usr/sbin/chown";
 pub const CHMOD: &str = "/bin/chmod";
 pub const MV: &str = "/bin/mv";
@@ -442,6 +443,19 @@ fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
         Step::Remove(APP_TMP_PATH.into()),
         // No ACLs: they could grant write access the mode bits do not show.
         Step::Run(Cmd::new(DITTO, &["--noacl", &src, APP_TMP_PATH])),
+        // The build is unsigned; an ad-hoc signature with the hardened runtime
+        // keeps other processes from injecting code or attaching a debugger.
+        Step::Run(Cmd::new(
+            CODESIGN,
+            &[
+                "--force",
+                "--sign",
+                "-",
+                "--options",
+                "runtime",
+                APP_TMP_PATH,
+            ],
+        )),
         Step::Run(Cmd::new(CHOWN, &["-R", "root:wheel", APP_TMP_PATH])),
         // Root's chown keeps setuid/setgid bits; a planted one would be setuid-root.
         Step::Run(Cmd::new(CHMOD, &["-R", "go-w,ug-s", APP_TMP_PATH])),
@@ -1365,6 +1379,17 @@ mod tests {
                 &[
                     "--noacl",
                     SRC_APP,
+                    "/usr/local/libexec/apiward/apiward.app.tmp",
+                ],
+            ),
+            run(
+                "/usr/bin/codesign",
+                &[
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--options",
+                    "runtime",
                     "/usr/local/libexec/apiward/apiward.app.tmp",
                 ],
             ),
