@@ -6,7 +6,7 @@ GUI 스펙(2026-12-04)에서 계획 번호가 바뀌었다: 보안 강화 = 계�
 
 ## 수동 검증 (사람과 함께)
 
-계획 1의 수동 검증(Task 10 Step 1~5)은 계획 2 Task 8 Step 2~5로 대신한다. 시스템 데몬을 `sudo aw install`로 설치한 뒤 같은 항목을 확인한다. 아래는 확인할 항목이다.
+계획 1의 수동 검증(Task 10 Step 1~5)은 계획 2 Task 8 Step 2~5로 대신한다. 시스템 데몬을 `sudo aw install`로 설치한 뒤 같은 항목을 확인한다. 아래는 확인할 항목이다. (계획 4a: `aw` 제거, 앱으로 확인)
 
 
 - 테스트용 키로 `aw add` → `aw list` → `aw check`
@@ -79,3 +79,15 @@ GUI 스펙(2026-12-04)에서 계획 번호가 바뀌었다: 보안 강화 = 계�
 
 ## 계획 4a 리뷰에서 미룬 항목
 
+- calllog 로테이션 중 부분 실패 (열린 핸들이 이름 바뀐 파일에 계속 씀)
+- read-during-rotation 문서 주석
+- 중복 plist assert, "failed install leaves it runnable" 주석 문구
+- ipc `early_error_response_survives_write_failure` 테스트 간헐 실패
+- rules.rs/state.rs 통계 id 접두사 중복
+- 오래된 pending route가 새 navigate를 덮을 수 있는 좁은 경합
+- 사용자 서비스용 "Open {service} key page" (내장 서비스만 존재)
+- 이력 문구, 기본 정렬 순서 (시안과 차이)
+- 등록 결과가 페이지를 떠난 뒤에도 이동, dialog native close 시 onclose 없음, 서비스 표시 이름, 빈 만료일은 유지, 대화상자 닫을 때 history 중복
+- SecretInput 오류 시 비우기를 고정하는 DOM 테스트 (happy-dom)
+- get_welcome/set_welcomed 메인 스레드 동기 실행, 로그인 안내 aria-describedby
+- CheckBundle이 ACL을 검사하지 않음 (`ditto --noacl`에 의존), check_bundle 테스트 소켓 경로 길이
