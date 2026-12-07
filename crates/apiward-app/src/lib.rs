@@ -164,6 +164,8 @@ pub fn run() {
             commands::get_launch_at_login,
             commands::set_launch_at_login,
             commands::take_pending_route,
+            commands::get_welcome,
+            commands::set_welcomed,
         ])
         .setup(|app| {
             // Menu bar only: no Dock icon.

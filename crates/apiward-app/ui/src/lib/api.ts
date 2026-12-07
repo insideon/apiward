@@ -240,3 +240,25 @@ export function getSettings(): Promise<Settings> {
 export function takePendingRoute(): Promise<string | null> {
   return invoke<string | null>("take_pending_route");
 }
+
+export function setSettings(settings: Settings): Promise<void> {
+  return invoke<void>("set_settings", { settings });
+}
+
+/** `null` when apiward is not installed; rejects with a message on failure. */
+export function getLaunchAtLogin(): Promise<boolean | null> {
+  return invoke<boolean | null>("get_launch_at_login");
+}
+
+export function setLaunchAtLogin(on: boolean): Promise<void> {
+  return invoke<void>("set_launch_at_login", { on });
+}
+
+/** True once the first-run screen has been dealt with. */
+export function getWelcome(): Promise<boolean> {
+  return invoke<boolean>("get_welcome");
+}
+
+export function setWelcomed(): Promise<void> {
+  return invoke<void>("set_welcomed");
+}

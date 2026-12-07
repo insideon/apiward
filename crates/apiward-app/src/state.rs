@@ -41,6 +41,10 @@ impl State {
         id.starts_with("ratelimit:") || id.starts_with("unusual:")
     }
 
+    pub fn mark_welcomed(&mut self) {
+        self.welcomed = true;
+    }
+
     pub fn load(path: &Path) -> State {
         std::fs::read(path)
             .ok()
@@ -94,6 +98,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcomed_default_false() {
+        assert!(!State::default().welcomed);
+        // An older state.json without the field is not welcomed either.
+        let old: State = serde_json::from_str(r#"{"sent":{"ids":{}}}"#).unwrap();
+        assert!(!old.welcomed);
+        let mut s = State::default();
+        s.mark_welcomed();
+        assert!(s.welcomed);
+    }
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()

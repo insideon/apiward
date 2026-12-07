@@ -64,4 +64,23 @@ describe("command argument keys", () => {
       ["pick_project_folder"],
     ]);
   });
+
+  it("settings commands", async () => {
+    const settings = {
+      notify: { expiry: true, rejected: true, rate_limit: false, unusual: true },
+      auto_check: true,
+    };
+    await api.setSettings(settings);
+    await api.setLaunchAtLogin(true);
+    await api.getLaunchAtLogin();
+    await api.getWelcome();
+    await api.setWelcomed();
+    expect(invoke.mock.calls).toEqual([
+      ["set_settings", { settings }],
+      ["set_launch_at_login", { on: true }],
+      ["get_launch_at_login"],
+      ["get_welcome"],
+      ["set_welcomed"],
+    ]);
+  });
 });

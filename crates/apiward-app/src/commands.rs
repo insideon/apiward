@@ -283,6 +283,25 @@ pub async fn set_launch_at_login(on: bool) -> Result<(), String> {
     blocking(move || crate::login::set_launch_at_login(on)).await
 }
 
+/// Whether the first-run screen has been shown. Read from the shared state.
+#[tauri::command]
+pub fn get_welcome(shared: State<'_, crate::scheduler::SharedState>) -> bool {
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .welcomed
+}
+
+/// Records that the first-run screen was dealt with. Goes through the shared
+/// state and saves it like the scheduler does, so neither overwrites the other.
+#[tauri::command]
+pub fn set_welcomed(app: AppHandle, shared: State<'_, crate::scheduler::SharedState>) {
+    let mut cur = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+    cur.mark_welcomed();
+    crate::scheduler::save_state(&app, &cur);
+}
+
 /// The last route sent with the `navigate` event. The event can fire before
 /// the page has loaded and is then lost, so the page takes this on mount.
 #[derive(Debug, Default)]

@@ -1,19 +1,23 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import { takePendingRoute } from "./lib/api";
+  import { getWelcome, takePendingRoute } from "./lib/api";
   import { routeOf, type Route } from "./lib/format";
   import { daemon } from "./lib/problem.svelte";
   import Sidebar from "./components/Sidebar.svelte";
-  import Placeholder from "./components/Placeholder.svelte";
   import Keys from "./pages/Keys.svelte";
   import KeyDetail from "./pages/KeyDetail.svelte";
   import CallLog from "./pages/CallLog.svelte";
   import AddKey from "./pages/AddKey.svelte";
   import RotateKey from "./pages/RotateKey.svelte";
   import Problem from "./pages/Problem.svelte";
+  import Settings from "./pages/Settings.svelte";
+  import Welcome from "./pages/Welcome.svelte";
 
   let hash = $state(location.hash);
+  /** The first-run screen, shown over the window until it is dealt with. */
+  let welcome = $state(false);
+  let navigated = false;
   const route: Route = $derived(routeOf(hash));
   /**
    * Remounts the page when the route or the daemon state changes. A key's
@@ -29,6 +33,9 @@
   }
 
   function go(next: string) {
+    // A route sent to the window (a notification click) wins over Welcome.
+    welcome = false;
+    navigated = true;
     if (location.hash === next) {
       hash = next;
     } else {
@@ -54,8 +61,12 @@
       else unlisten = un;
     });
     void takePendingRoute()
-      .then((r) => {
-        if (r) go(r);
+      .then(async (r) => {
+        if (r) {
+          go(r);
+          return;
+        }
+        if (!(await getWelcome()) && !navigated) welcome = true;
       })
       .catch(() => {});
 
@@ -67,7 +78,9 @@
   });
 </script>
 
-{#if daemon.problem !== null}
+{#if welcome}
+  <Welcome {go} />
+{:else if daemon.problem !== null}
   <Problem message={daemon.problem} />
 {:else}
   <div class="layout">
@@ -83,7 +96,7 @@
         {:else if route.page === "log"}
           <CallLog />
         {:else if route.page === "settings"}
-          <Placeholder title="Settings" />
+          <Settings />
         {:else if route.page === "add"}
           <AddKey />
         {:else if route.page === "rotate"}
