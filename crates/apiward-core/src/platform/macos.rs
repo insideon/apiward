@@ -13,6 +13,19 @@ pub const APP_AGENT_LABEL: &str = "dev.apiward.app";
 /// LaunchAgent plist the installer writes for the menu bar app.
 pub const APP_AGENT_PLIST: &str = "/Library/LaunchAgents/dev.apiward.app.plist";
 
+/// Whether `launchctl print-disabled gui/{uid}` output leaves the app agent
+/// enabled: true unless its line says `disabled` (or `true`, as older macOS
+/// printed).
+pub fn app_agent_enabled(print_disabled: &str) -> bool {
+    let quoted = format!("\"{APP_AGENT_LABEL}\"");
+    !print_disabled.lines().any(|line| {
+        let Some((name, value)) = line.split_once("=>") else {
+            return false;
+        };
+        name.trim() == quoted && matches!(value.trim(), "disabled" | "true")
+    })
+}
+
 /// Fixed system locations of the daemon's data and runtime directories.
 pub fn system_paths() -> DaemonPaths {
     DaemonPaths {

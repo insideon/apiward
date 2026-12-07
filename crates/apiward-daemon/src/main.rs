@@ -24,6 +24,8 @@ const NOT_RELEASE: &str = "apiward-daemon install needs a release build (cargo b
 const APP_INSTALLED: &str =
     "apiward app installed at /usr/local/libexec/apiward/apiward.app and starts at login.";
 const APP_LOOK: &str = "Look for the key icon in the menu bar.";
+const OTHER_USERS_KEEP_APP: &str =
+    "Other logged-in users keep the menu bar app running until they log out.";
 const NO_SUDO_UID: &str = "run apiward-daemon install with sudo from your user account";
 
 #[derive(Parser)]
@@ -202,6 +204,10 @@ fn run_uninstall(purge: bool) -> CliResult {
             system_paths().data_dir.display()
         );
     }
+    // Without SUDO_UID no GUI session's app was stopped.
+    if sudo_uid.is_none() {
+        println!("{OTHER_USERS_KEEP_APP}");
+    }
     Ok(())
 }
 
@@ -266,12 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_lines() {
-        assert_eq!(
-            APP_INSTALLED,
-            "apiward app installed at /usr/local/libexec/apiward/apiward.app and starts at login."
-        );
-        assert_eq!(APP_LOOK, "Look for the key icon in the menu bar.");
+    fn completion_line_names_the_installed_app() {
         assert!(APP_INSTALLED.contains(macos_install::APP_PATH));
     }
 }

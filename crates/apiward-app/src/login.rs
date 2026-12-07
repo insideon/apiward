@@ -55,17 +55,8 @@ impl Launchctl for System {
     }
 }
 
-/// Whether `print-disabled` output leaves the app enabled: true unless its
-/// line says `disabled` (or `true`, as older macOS printed).
-pub fn parse_enabled(print_disabled: &str) -> bool {
-    let quoted = format!("\"{LABEL}\"");
-    !print_disabled.lines().any(|line| {
-        let Some((name, value)) = line.split_once("=>") else {
-            return false;
-        };
-        name.trim() == quoted && matches!(value.trim(), "disabled" | "true")
-    })
-}
+/// Whether `print-disabled` output leaves the app enabled (shared with the installer).
+pub use apiward_core::platform::macos::app_agent_enabled as parse_enabled;
 
 /// `Ok(None)` when the app is not installed (a development run), where it
 /// cannot be set; `Err` when launchctl cannot tell.

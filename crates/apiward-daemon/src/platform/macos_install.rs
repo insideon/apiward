@@ -34,6 +34,8 @@ pub const AGENT_LABEL: &str = apiward_core::platform::macos::APP_AGENT_LABEL;
 pub const AGENT_PLIST: &str = apiward_core::platform::macos::APP_AGENT_PLIST;
 /// Folder holding `AGENT_PLIST`; must be root-only.
 pub const LAUNCH_AGENTS_DIR: &str = "/Library/LaunchAgents";
+/// Printed (not an error) when the app agent cannot be started now.
+pub const AGENT_START_WARNING: &str = "apiward app installed; it will start at your next login.";
 /// Binary of older installs (one `aw` for everything); removed on install and uninstall.
 pub const OLD_BINARY_PATH: &str = "/usr/local/libexec/apiward/aw";
 /// Symlink older installs put on PATH; removed only if it still points to `OLD_BINARY_PATH`.
@@ -85,6 +87,33 @@ pub enum InstallError {
     UnloadTimeout { check: Cmd, timeout: Duration },
     #[error("not an apiward app bundle: {}", .0.display())]
     NotAppBundle(PathBuf),
+    /// `path` is relative to the bundle.
+    #[error("the app bundle {fault}: {}", path.display())]
+    BadBundle { fault: BundleFault, path: PathBuf },
+}
+
+/// Why the root-owned copy of the app bundle was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleFault {
+    Symlink,
+    SpecialFile,
+    SetId,
+    NotRoot,
+    Writable,
+    NoExecutable,
+}
+
+impl fmt::Display for BundleFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            BundleFault::Symlink => "contains a symlink",
+            BundleFault::SpecialFile => "contains something that is not a regular file or folder",
+            BundleFault::SetId => "contains a setuid or setgid file",
+            BundleFault::NotRoot => "contains an entry not owned by root",
+            BundleFault::Writable => "contains an entry writable by group or others",
+            BundleFault::NoExecutable => "has no regular file at",
+        })
+    }
 }
 
 /// An external command.
@@ -159,6 +188,21 @@ pub enum Step {
     WaitForSocket { path: PathBuf, timeout: Duration },
     /// Run `check` (output discarded) until it exits non-zero.
     WaitUntilFails { check: Cmd, timeout: Duration },
+    /// Walk the bundle at `path` without following links and fail with
+    /// `BadBundle` on any symlink, special file, setuid/setgid bit, entry not
+    /// owned by root or writable by group/others, or a missing
+    /// `Contents/MacOS/apiward`.
+    CheckBundle(PathBuf),
+    /// Start the app agent in a user's GUI session. Skipped when `session`
+    /// fails (no GUI session: it starts at next login) or when `print_disabled`
+    /// shows the user turned "Open at login" off. A failing `bootstrap` only
+    /// prints `warning`; the install goes on.
+    StartAgent {
+        session: Cmd,
+        print_disabled: Cmd,
+        bootstrap: Cmd,
+        warning: String,
+    },
 }
 
 /// What to do about the `_apiward` account.
@@ -396,9 +440,15 @@ fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
     let mut steps = vec![
         Step::CheckRootOnly(BINARY_DIR.into()),
         Step::Remove(APP_TMP_PATH.into()),
-        Step::Run(Cmd::new(DITTO, &[&src, APP_TMP_PATH])),
+        // No ACLs: they could grant write access the mode bits do not show.
+        Step::Run(Cmd::new(DITTO, &["--noacl", &src, APP_TMP_PATH])),
         Step::Run(Cmd::new(CHOWN, &["-R", "root:wheel", APP_TMP_PATH])),
-        Step::Run(Cmd::new(CHMOD, &["-R", "go-w", APP_TMP_PATH])),
+        // Root's chown keeps setuid/setgid bits; a planted one would be setuid-root.
+        Step::Run(Cmd::new(CHMOD, &["-R", "go-w,ug-s", APP_TMP_PATH])),
+        // Re-check the root-owned copy itself, not only the source: the source
+        // could change after validation, and ditto copies symlinks as they are.
+        // A refused copy stays in the root-only folder; the next install removes it.
+        Step::CheckBundle(APP_TMP_PATH.into()),
         Step::Remove(APP_PATH.into()),
         Step::Run(Cmd::new(MV, &[APP_TMP_PATH, APP_PATH])),
         Step::CheckRootOnly(LAUNCH_AGENTS_DIR.into()),
@@ -413,9 +463,11 @@ fn app_steps(app_source: &Path, sudo_uid: Option<u32>) -> Vec<Step> {
     if let Some(uid) = sudo_uid {
         let session = format!("gui/{uid}");
         steps.extend(bootout_if_loaded(&agent_target(uid)));
-        steps.push(Step::RunIf {
-            check: Cmd::new(LAUNCHCTL, &["print", &session]),
-            then: Cmd::new(LAUNCHCTL, &["bootstrap", &session, AGENT_PLIST]),
+        steps.push(Step::StartAgent {
+            session: Cmd::new(LAUNCHCTL, &["print", &session]),
+            print_disabled: Cmd::new(LAUNCHCTL, &["print-disabled", &session]),
+            bootstrap: Cmd::new(LAUNCHCTL, &["bootstrap", &session, AGENT_PLIST]),
+            warning: AGENT_START_WARNING.into(),
         });
     }
     steps
@@ -616,6 +668,13 @@ pub trait Runner {
     fn stat(&self, path: &Path) -> io::Result<(u32, u32)>;
     fn socket_ready(&mut self, path: &Path) -> bool;
     fn sleep(&mut self, d: Duration);
+    /// Runs a command and returns its stdout if it exited 0, `None` otherwise.
+    fn output(&mut self, cmd: &Cmd) -> io::Result<Option<String>>;
+    /// The first problem in the root-owned bundle at `path` (with the
+    /// offending path relative to the bundle), or `None` if it is clean.
+    fn check_bundle(&mut self, path: &Path) -> io::Result<Option<(BundleFault, PathBuf)>>;
+    /// Prints a warning that does not stop the install.
+    fn warn(&mut self, msg: &str);
 }
 
 /// Runs the steps in order and stops at the first failure.
@@ -704,6 +763,36 @@ pub fn execute(steps: &[Step], runner: &mut impl Runner) -> Result<(), InstallEr
                     }
                     runner.sleep(SOCKET_POLL);
                     waited += SOCKET_POLL;
+                }
+            }
+            Step::CheckBundle(path) => {
+                let found = runner
+                    .check_bundle(path)
+                    .map_err(io_err(format!("cannot inspect {}", path.display())))?;
+                if let Some((fault, path)) = found {
+                    return Err(InstallError::BadBundle { fault, path });
+                }
+            }
+            Step::StartAgent {
+                session,
+                print_disabled,
+                bootstrap,
+                warning,
+            } => {
+                let logged_in = runner
+                    .run(session, true)
+                    .map_err(io_err(format!("cannot run `{session}`")))?;
+                if !logged_in {
+                    continue;
+                }
+                // If launchctl cannot tell, try anyway: a failure only warns.
+                if let Ok(Some(out)) = runner.output(print_disabled)
+                    && !apiward_core::platform::macos::app_agent_enabled(&out)
+                {
+                    continue;
+                }
+                if !matches!(runner.run(bootstrap, false), Ok(true)) {
+                    runner.warn(warning);
                 }
             }
         }
@@ -1273,7 +1362,11 @@ mod tests {
             Step::Remove(p("/usr/local/libexec/apiward/apiward.app.tmp")),
             run(
                 "/usr/bin/ditto",
-                &[SRC_APP, "/usr/local/libexec/apiward/apiward.app.tmp"],
+                &[
+                    "--noacl",
+                    SRC_APP,
+                    "/usr/local/libexec/apiward/apiward.app.tmp",
+                ],
             ),
             run(
                 "/usr/sbin/chown",
@@ -1285,8 +1378,13 @@ mod tests {
             ),
             run(
                 "/bin/chmod",
-                &["-R", "go-w", "/usr/local/libexec/apiward/apiward.app.tmp"],
+                &[
+                    "-R",
+                    "go-w,ug-s",
+                    "/usr/local/libexec/apiward/apiward.app.tmp",
+                ],
             ),
+            Step::CheckBundle(p("/usr/local/libexec/apiward/apiward.app.tmp")),
             Step::Remove(p("/usr/local/libexec/apiward/apiward.app")),
             run(
                 "/bin/mv",
@@ -1382,9 +1480,15 @@ mod tests {
         let mut expected = tail_steps(310, 311, "allowed_uids = [501]\nport = 7777\n");
         expected.extend(app_steps());
         expected.extend(agent_bootout(501));
-        expected.push(Step::RunIf {
-            check: Cmd::new(LAUNCHCTL, &["print", "gui/501"]),
-            then: Cmd::new(
+        expected.push(start_agent_501());
+        assert_eq!(steps, expected);
+    }
+
+    fn start_agent_501() -> Step {
+        Step::StartAgent {
+            session: Cmd::new(LAUNCHCTL, &["print", "gui/501"]),
+            print_disabled: Cmd::new(LAUNCHCTL, &["print-disabled", "gui/501"]),
+            bootstrap: Cmd::new(
                 LAUNCHCTL,
                 &[
                     "bootstrap",
@@ -1392,8 +1496,122 @@ mod tests {
                     "/Library/LaunchAgents/dev.apiward.app.plist",
                 ],
             ),
-        });
-        assert_eq!(steps, expected);
+            warning: "apiward app installed; it will start at your next login.".into(),
+        }
+    }
+
+    const BOOTSTRAP_501: &str =
+        "/bin/launchctl bootstrap gui/501 /Library/LaunchAgents/dev.apiward.app.plist";
+    const START_WARNING: &str = "warn apiward app installed; it will start at your next login.";
+
+    #[test]
+    fn start_agent_bootstraps_when_enabled() {
+        let mut r = FakeRunner {
+            outputs: HashMap::from([(
+                "/bin/launchctl print-disabled gui/501".to_string(),
+                "disabled services = {\n\t\"dev.apiward.app\" => enabled\n}\n".to_string(),
+            )]),
+            ..Default::default()
+        };
+        execute(&[start_agent_501()], &mut r).unwrap();
+        assert_eq!(
+            r.log,
+            vec![
+                "run(quiet) /bin/launchctl print gui/501".to_string(),
+                "output /bin/launchctl print-disabled gui/501".to_string(),
+                format!("run {BOOTSTRAP_501}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_agent_skipped_when_user_turned_it_off() {
+        for state in ["disabled", "true"] {
+            let mut r = FakeRunner {
+                outputs: HashMap::from([(
+                    "/bin/launchctl print-disabled gui/501".to_string(),
+                    format!("disabled services = {{\n\t\"dev.apiward.app\" => {state}\n}}\n"),
+                )]),
+                ..Default::default()
+            };
+            execute(&[start_agent_501()], &mut r).unwrap();
+            assert!(
+                !r.log.iter().any(|l| l.contains("bootstrap")),
+                "{state}: {:?}",
+                r.log
+            );
+        }
+    }
+
+    #[test]
+    fn start_agent_bootstrap_failure_only_warns() {
+        let mut r = FakeRunner {
+            fail: vec![BOOTSTRAP_501.into()],
+            ..Default::default()
+        };
+        // The rest of the install still runs.
+        let steps = [start_agent_501(), Step::Remove(p("/x"))];
+        execute(&steps, &mut r).unwrap();
+        assert_eq!(
+            r.log,
+            vec![
+                "run(quiet) /bin/launchctl print gui/501".to_string(),
+                "output /bin/launchctl print-disabled gui/501".to_string(),
+                format!("run {BOOTSTRAP_501}"),
+                START_WARNING.to_string(),
+                "rm /x".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn check_bundle_failure_stops_before_the_app_is_replaced() {
+        let (account, config) = daemon_account();
+        let steps = install_steps(
+            &account,
+            Path::new("/tmp/build/apiward-daemon"),
+            &config,
+            Some(Path::new(SRC_APP)),
+            Some(501),
+        );
+        let check = steps
+            .iter()
+            .position(|s| matches!(s, Step::CheckBundle(_)))
+            .unwrap();
+        let mut r = FakeRunner {
+            stat: good_chain(),
+            bundle_fault: Some((BundleFault::Symlink, p("Contents/Frameworks/x"))),
+            ..Default::default()
+        };
+        let err = execute(&steps[check..], &mut r).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the app bundle contains a symlink: Contents/Frameworks/x"
+        );
+        assert_eq!(
+            r.log,
+            vec!["check bundle /usr/local/libexec/apiward/apiward.app.tmp"]
+        );
+        for (fault, text) in [
+            (BundleFault::Symlink, "contains a symlink"),
+            (
+                BundleFault::SpecialFile,
+                "contains something that is not a regular file or folder",
+            ),
+            (BundleFault::SetId, "contains a setuid or setgid file"),
+            (BundleFault::NotRoot, "contains an entry not owned by root"),
+            (
+                BundleFault::Writable,
+                "contains an entry writable by group or others",
+            ),
+            (BundleFault::NoExecutable, "has no regular file at"),
+        ] {
+            let e = InstallError::BadBundle {
+                fault,
+                path: p("a/b"),
+            };
+            assert_eq!(e.to_string(), format!("the app bundle {text}: a/b"));
+        }
     }
 
     #[test]
@@ -1416,6 +1634,7 @@ mod tests {
             ..Default::default()
         };
         execute(&steps[start..], &mut r).unwrap();
+        // No print-disabled, no bootstrap, no warning.
         assert_eq!(
             r.log,
             vec![
@@ -1510,7 +1729,7 @@ mod tests {
         std::fs::write(&file_app, "x").unwrap();
         assert!(validate_app_bundle(&file_app).is_err());
 
-        // A real bundle, reached through a relative-looking path: canonicalized.
+        // A real bundle named through a path with `..` resolves to its canonical path.
         let good = root.join("apiward.app");
         std::fs::create_dir_all(good.join("Contents/MacOS")).unwrap();
         std::fs::write(good.join("Contents/MacOS/apiward"), "bin").unwrap();
@@ -1536,6 +1755,10 @@ mod tests {
         polls: usize,
         /// Commands that exit 0 this many more times, then fail.
         ok_times: HashMap<String, usize>,
+        /// stdout of `output` commands; others print nothing.
+        outputs: HashMap<String, String>,
+        /// What `check_bundle` reports.
+        bundle_fault: Option<(BundleFault, PathBuf)>,
     }
 
     impl Runner for FakeRunner {
@@ -1602,6 +1825,25 @@ mod tests {
         }
         fn sleep(&mut self, d: Duration) {
             self.log.push(format!("sleep {}ms", d.as_millis()));
+        }
+        fn output(&mut self, cmd: &Cmd) -> io::Result<Option<String>> {
+            self.log.push(format!("output {cmd}"));
+            if self.fail.contains(&cmd.to_string()) {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.outputs
+                    .get(&cmd.to_string())
+                    .cloned()
+                    .unwrap_or_default(),
+            ))
+        }
+        fn check_bundle(&mut self, path: &Path) -> io::Result<Option<(BundleFault, PathBuf)>> {
+            self.log.push(format!("check bundle {}", path.display()));
+            Ok(self.bundle_fault.clone())
+        }
+        fn warn(&mut self, msg: &str) {
+            self.log.push(format!("warn {msg}"));
         }
     }
 
