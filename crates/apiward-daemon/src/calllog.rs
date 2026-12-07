@@ -99,9 +99,12 @@ impl CallLog {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            for line in BufReader::new(file).lines() {
+            // Raw lines: one that is not valid UTF-8 (a record cut off mid
+            // character) is skipped like any malformed line. Only a read
+            // error ends the file.
+            for line in BufReader::new(file).split(b'\n') {
                 let Ok(line) = line else { break };
-                if let Ok(r) = serde_json::from_str::<CallRecord>(&line) {
+                if let Ok(r) = serde_json::from_slice::<CallRecord>(&line) {
                     f(r);
                 }
             }
@@ -349,6 +352,30 @@ mod tests {
 
         std::fs::remove_file(d.join("calls.jsonl")).unwrap();
         assert!(log.read(&filter(501), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_line_does_not_hide_later_records() {
+        let d = tmp("utf8");
+        let log = CallLog::open(&d).unwrap();
+        log.append(&rec(Utc::now(), "k/a", "/p")).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join("calls.jsonl"))
+                .unwrap();
+            // A record cut off in the middle of "é" (0xC3 0xA9).
+            f.write_all(b"{\"key\":\"caf\xC3\n").unwrap();
+        }
+        log.append(&rec(Utc::now(), "k/b", "/p")).unwrap();
+        let keys: Vec<String> = log
+            .read(&filter(501), 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(keys, vec!["k/b", "k/a"]);
     }
 
     fn line_len(r: &CallRecord) -> u64 {
