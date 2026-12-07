@@ -25,7 +25,9 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::NotInstalled => f.write_str("apiward is not installed."),
-            ClientError::NotRunning => f.write_str("The apiward daemon is not running."),
+            ClientError::NotRunning => f.write_str(
+                "The apiward daemon is not running. Restart your Mac, or run `sudo launchctl kickstart -k system/dev.apiward.daemon`.",
+            ),
             ClientError::WrongPeer => f.write_str(
                 "Refusing to talk to the apiward socket: it is not owned by _apiward. Something may be impersonating apiward.",
             ),
@@ -150,6 +152,14 @@ mod tests {
         let t = serve_once(&s3, Response::Ok);
         assert_eq!(call_at(&s3, uid, &Request::List).unwrap(), Response::Ok);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn not_running_says_how_to_start_it() {
+        assert_eq!(
+            ClientError::NotRunning.to_string(),
+            "The apiward daemon is not running. Restart your Mac, or run `sudo launchctl kickstart -k system/dev.apiward.daemon`."
+        );
     }
 
     #[test]

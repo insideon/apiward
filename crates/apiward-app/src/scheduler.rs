@@ -426,7 +426,9 @@ mod tests {
         assert!(r.notices.is_empty());
         assert_eq!(
             r.summary.problem.as_deref(),
-            Some("The apiward daemon is not running.")
+            Some(
+                "The apiward daemon is not running. Restart your Mac, or run `sudo launchctl kickstart -k system/dev.apiward.daemon`."
+            )
         );
         assert_eq!(state, State::default());
 

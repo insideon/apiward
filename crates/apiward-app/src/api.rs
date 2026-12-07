@@ -446,7 +446,7 @@ mod tests {
         let fake = FakeDaemon::new(vec![Err(ClientError::NotRunning)]);
         assert_eq!(
             stats(&fake, 7).unwrap_err(),
-            "The apiward daemon is not running."
+            "The apiward daemon is not running. Restart your Mac, or run `sudo launchctl kickstart -k system/dev.apiward.daemon`."
         );
     }
 
