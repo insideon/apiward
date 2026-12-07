@@ -18,7 +18,7 @@
   }
 </script>
 
-<main class="problem">
+<section class="problem">
   <svg aria-hidden="true" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
     ><path d="M12 3l10 18H2z"></path><path d="M12 10v5M12 18v.5"></path></svg
   >
@@ -27,7 +27,7 @@
   <button type="button" class="btn btn-primary" disabled={trying} onclick={retry}>
     {trying ? "Trying…" : "Try again"}
   </button>
-</main>
+</section>
 
 <style>
   .problem {

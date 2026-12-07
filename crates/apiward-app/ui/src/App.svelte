@@ -3,6 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getWelcome, takePendingRoute } from "./lib/api";
   import { routeOf, type Route } from "./lib/format";
+  import { overridesWelcome, reloadsOnFocus, screenOf, showsProblem } from "./lib/screen";
   import { daemon } from "./lib/problem.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import Keys from "./pages/Keys.svelte";
@@ -15,15 +16,20 @@
   import Welcome from "./pages/Welcome.svelte";
 
   let hash = $state(location.hash);
-  /** The first-run screen, shown over the window until it is dealt with. */
-  let welcome = $state(false);
-  let navigated = false;
+  /** `get_welcome`'s answer; `null` until it arrives, so Welcome never flashes. */
+  let welcomed = $state<boolean | null>(null);
+  /** A key's page was sent to the window (a notification click); it wins over Welcome. */
+  let keyRouted = $state(false);
+  /** Bumped to reload the page: on every navigate (even to the same route) and on focus. */
+  let refresh = $state(0);
   const route: Route = $derived(routeOf(hash));
+  const screen = $derived(screenOf(welcomed, keyRouted));
   /**
-   * Remounts the page when the route or the daemon state changes. A key's
-   * edit, link and remove dialogs open over its page, so those routes keep it.
+   * Remounts the page when the route, the daemon state or `refresh` changes.
+   * A key's edit, link and remove dialogs open over its page, so those routes
+   * keep it.
    */
-  const pageKey = $derived(`${pageId(route, hash)}|${daemon.generation}`);
+  const pageKey = $derived(`${pageId(route, hash)}|${daemon.generation}|${refresh}`);
 
   function pageId(r: Route, h: string): string {
     if (r.page === "key" || r.page === "edit" || r.page === "link" || r.page === "remove") {
@@ -32,15 +38,21 @@
     return h;
   }
 
+  /** A route sent to the window by the app (`navigate` or a pending route). */
   function go(next: string) {
-    // A route sent to the window (a notification click) wins over Welcome.
-    welcome = false;
-    navigated = true;
+    if (overridesWelcome(next)) keyRouted = true;
+    refresh += 1;
     if (location.hash === next) {
       hash = next;
     } else {
       location.hash = next;
     }
+  }
+
+  /** Welcome's buttons: the user is welcomed (saved by Welcome itself). */
+  function leaveWelcome(next: string) {
+    welcomed = true;
+    go(next);
   }
 
   onMount(() => {
@@ -50,59 +62,65 @@
     hash = location.hash;
 
     // Listen first, then pick up a route sent before the page loaded.
-    let unlisten: (() => void) | null = null;
+    const unlisteners: (() => void)[] = [];
     let stopped = false;
+    const keep = (un: () => void) => {
+      if (stopped) un();
+      else unlisteners.push(un);
+    };
     void listen<string>("navigate", (e) => {
       go(e.payload);
       // Already delivered; drop the copy kept for a page that was not loaded.
       void takePendingRoute().catch(() => {});
-    }).then((un) => {
-      if (stopped) un();
-      else unlisten = un;
-    });
+    }).then(keep);
+    // Closing only hides the window: reload what it shows when it comes back.
+    void listen("tauri://focus", () => {
+      if (reloadsOnFocus(route)) refresh += 1;
+    }).then(keep);
     void takePendingRoute()
-      .then(async (r) => {
-        if (r) {
-          go(r);
-          return;
-        }
-        if (!(await getWelcome()) && !navigated) welcome = true;
+      .then((r) => {
+        if (r) go(r);
       })
       .catch(() => {});
+    void getWelcome()
+      .then((w) => (welcomed = w))
+      .catch(() => (welcomed = true));
 
     return () => {
       stopped = true;
       window.removeEventListener("hashchange", onHash);
-      unlisten?.();
+      for (const un of unlisteners) un();
     };
   });
 </script>
 
-{#if welcome}
-  <Welcome {go} />
-{:else if daemon.problem !== null}
-  <Problem message={daemon.problem} />
-{:else}
+{#if screen === "welcome"}
+  <Welcome go={leaveWelcome} />
+{:else if screen === "app"}
   <div class="layout">
     <Sidebar {route} />
     <main class="main">
-      {#key pageKey}
-        {#if route.page === "keys"}
-          <Keys />
-        {:else if route.page === "key"}
-          <KeyDetail name={route.name} />
-        {:else if route.page === "edit" || route.page === "link" || route.page === "remove"}
-          <KeyDetail name={route.name} dialog={route.page} />
-        {:else if route.page === "log"}
-          <CallLog />
-        {:else if route.page === "settings"}
-          <Settings />
-        {:else if route.page === "add"}
-          <AddKey />
-        {:else if route.page === "rotate"}
-          <RotateKey name={route.name} />
-        {/if}
-      {/key}
+      {#if showsProblem(daemon.problem, route)}
+        <Problem message={daemon.problem ?? ""} />
+      {:else}
+        {#key pageKey}
+          {#if route.page === "keys"}
+            <Keys />
+          {:else if route.page === "key"}
+            <KeyDetail name={route.name} />
+          {:else if route.page === "edit" || route.page === "link" || route.page === "remove"}
+            <KeyDetail name={route.name} dialog={route.page} />
+          {:else if route.page === "log"}
+            <CallLog />
+          {:else if route.page === "settings"}
+            <Settings />
+          {:else if route.page === "add"}
+            <AddKey />
+          {:else if route.page === "rotate"}
+            <RotateKey name={route.name} />
+          {/if}
+        {/key}
+      {/if}
     </main>
   </div>
 {/if}
