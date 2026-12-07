@@ -1025,6 +1025,9 @@ async fn refused_logging_is_capped_per_token() {
     }
     assert_eq!(statuses[0], 200);
     assert!(statuses[1..].iter().all(|s| *s == 429), "{statuses:?}");
+    // 69 refusals: 60 are logged when they fall in one UTC minute, up to all 69
+    // when they straddle a minute boundary. The exact per-minute cap is tested
+    // with an injected time in proxy.rs.
     let refused = logged(&h).iter().filter(|r| r["refused"] == true).count();
-    assert_eq!(refused, 60);
+    assert!((60..=69).contains(&refused), "{refused}");
 }

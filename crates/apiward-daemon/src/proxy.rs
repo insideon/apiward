@@ -45,19 +45,22 @@ pub struct ProxyState {
 /// At most this many refusals per token per UTC minute are written to the call log.
 pub const REFUSED_LOG_PER_MIN: u32 = 60;
 
-impl ProxyState {
-    /// True while the token is under its refused-logging budget for this minute.
-    fn refused_log_allowed(&self, token: &str, now: chrono::DateTime<Utc>) -> bool {
-        let minute = now.timestamp().div_euclid(60);
-        let mut map = self.refused_log.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (m, _)| *m == minute);
-        let entry = map.entry(token.to_string()).or_insert((minute, 0));
-        if entry.1 >= REFUSED_LOG_PER_MIN {
-            return false;
-        }
-        entry.1 += 1;
-        true
+/// True while `token` is under its refused-logging budget for the UTC minute
+/// of `now`; counts the entry. Entries of earlier minutes are dropped.
+fn refused_log_allowed(
+    budget: &Mutex<HashMap<String, (i64, u32)>>,
+    token: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let minute = now.timestamp().div_euclid(60);
+    let mut map = budget.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (m, _)| *m == minute);
+    let entry = map.entry(token.to_string()).or_insert((minute, 0));
+    if entry.1 >= REFUSED_LOG_PER_MIN {
+        return false;
     }
+    entry.1 += 1;
+    true
 }
 
 /// HTTP client for the proxy.
@@ -195,7 +198,7 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     // marked as refused so apiward's own 429 can be told apart from the service's.
     let refuse = |status: StatusCode, message: &str| {
         let now = Utc::now();
-        if st.refused_log_allowed(&binding.token, now) {
+        if refused_log_allowed(&st.refused_log, &binding.token, now) {
             let _ = st.log.append(&record(status, now, 0, true));
         }
         error(status, message)
@@ -309,4 +312,25 @@ async fn handle(State(st): State<ProxyState>, req: Request) -> Response {
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_log_budget_is_per_token_per_utc_minute() {
+        let budget = Mutex::new(HashMap::new());
+        let minute: chrono::DateTime<Utc> = "2026-12-04T10:00:00Z".parse().unwrap();
+        let late = minute + chrono::Duration::seconds(59);
+        for _ in 0..REFUSED_LOG_PER_MIN {
+            assert!(refused_log_allowed(&budget, "a", minute));
+        }
+        assert!(!refused_log_allowed(&budget, "a", late));
+        // Another token has its own budget.
+        assert!(refused_log_allowed(&budget, "b", late));
+        // The next UTC minute starts again.
+        let next = minute + chrono::Duration::seconds(60);
+        assert!(refused_log_allowed(&budget, "a", next));
+    }
 }
