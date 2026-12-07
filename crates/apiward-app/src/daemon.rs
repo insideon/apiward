@@ -17,6 +17,12 @@ impl Daemon for SocketDaemon {
     }
 }
 
+/// The app's first daemon call: true if the daemon refused this OS user (one
+/// not in its allowed list). Decided by the error variant, not its text.
+pub fn refuses_this_user(d: &dyn Daemon) -> bool {
+    matches!(d.call(&Request::List), Err(ClientError::NotAllowed(_)))
+}
+
 /// Records each request (as JSON and as its `Debug` text) and answers with
 /// the queued replies in order.
 #[cfg(test)]
@@ -66,5 +72,26 @@ impl Daemon for FakeDaemon {
             .unwrap()
             .pop_front()
             .expect("FakeDaemon: no reply queued")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_is_told_by_the_variant() {
+        let refused = FakeDaemon::new(vec![Err(ClientError::NotAllowed("no".into()))]);
+        assert!(refuses_this_user(&refused));
+        assert_eq!(refused.ops(), vec!["list"]);
+        // Other errors, even with the same text, and answers do not quit the app.
+        for reply in [
+            Err(ClientError::NotRunning),
+            Err(ClientError::NotInstalled),
+            Err(ClientError::Daemon(apiward_core::ipc::NOT_ALLOWED.into())),
+            Ok(Response::Keys(vec![])),
+        ] {
+            assert!(!refuses_this_user(&FakeDaemon::new(vec![reply])));
+        }
     }
 }

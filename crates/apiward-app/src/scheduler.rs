@@ -181,6 +181,13 @@ pub fn spawn(app: AppHandle, daemon: Arc<dyn Daemon>, rx: Receiver<()>) {
 }
 
 fn run(app: &AppHandle, daemon: &dyn Daemon, rx: &Receiver<()>) {
+    // Another user's login started the app, but the daemon serves only its
+    // allowed users. Quit quietly with 0: the LaunchAgent restarts the app
+    // only after an unsuccessful exit.
+    if crate::daemon::refuses_this_user(daemon) {
+        app.exit(0);
+        return;
+    }
     loop {
         // A bug in one round must not end the background check.
         let round = std::panic::catch_unwind(AssertUnwindSafe(|| run_once(app, daemon)));
